@@ -171,7 +171,18 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
     $actions  = [];
     $anyError = false;
 
+    $url = $baseUrl . '/api/v1/servers/' . rawurlencode($serverId) . '/zones/' . rawurlencode($zoneId);
+
     foreach ($ipsByType as $type => $currentIPs) {
+        // PowerDNS raises the SOA serial on every PATCH of a zone with
+        // SOA-EDIT-API, even when nothing changed. Skip RRsets that match.
+        if (mwddns_pdns_rrset_matches($url, $apiKey, $fqdn, $type, array_keys($currentIPs), $ttl)) {
+            foreach (array_keys($currentIPs) as $ip) {
+                $actions[] = ['action' => 'unchanged', 'ip' => $ip, 'type' => $type, 'ok' => true, 'error' => ''];
+            }
+            continue;
+        }
+
         // Build the records array: all current IPs become the new RRset content
         $records = [];
         foreach (array_keys($currentIPs) as $ip) {
@@ -188,16 +199,21 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
         ];
     }
 
-    if (empty($rrsets)) {
+    if (empty($ipsByType)) {
         return ['ok' => false, 'message' => 'No RRsets to update.', 'actions' => []];
     }
+    if (empty($rrsets)) {
+        return ['ok' => true, 'message' => 'Records already up to date.', 'actions' => $actions];
+    }
 
-    $url = $baseUrl . '/api/v1/servers/' . rawurlencode($serverId) . '/zones/' . rawurlencode($zoneId);
     $res = mwddns_pdns_request('PATCH', $url, $apiKey, ['rrsets' => $rrsets]);
 
     if (!$res['ok']) {
         // Mark all pre-logged actions as failed
         foreach ($actions as &$a) {
+            if ($a['action'] === 'unchanged') {
+                continue;
+            }
             $a['ok']    = false;
             $a['error'] = $res['error'];
         }
@@ -215,6 +231,48 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
 /* =========================================================
  * Internal PowerDNS HTTP API helpers
  * ========================================================= */
+
+/**
+ * Check whether an RRset already has exactly the wanted addresses and TTL.
+ * Returns false when the current state cannot be read, so the caller writes it.
+ */
+function mwddns_pdns_rrset_matches(
+    string $zoneUrl,
+    string $apiKey,
+    string $fqdn,
+    string $type,
+    array $ips,
+    int $ttl
+): bool {
+    // Servers without this filter return the whole zone, so filter again below.
+    $query = http_build_query(['rrset_name' => $fqdn, 'rrset_type' => $type]);
+    $res = mwddns_pdns_request('GET', $zoneUrl . '?' . $query, $apiKey);
+    if (!$res['ok'] || !is_array($res['data']['rrsets'] ?? null)) {
+        return false;
+    }
+
+    $current = [];
+    foreach ($res['data']['rrsets'] as $rrset) {
+        if (strcasecmp((string)($rrset['name'] ?? ''), $fqdn) !== 0 || ($rrset['type'] ?? '') !== $type) {
+            continue;
+        }
+        if ((int)($rrset['ttl'] ?? 0) !== $ttl) {
+            return false;
+        }
+        foreach ($rrset['records'] ?? [] as $record) {
+            $address = @inet_pton((string)($record['content'] ?? ''));
+            if (!empty($record['disabled']) || $address === false) {
+                return false;
+            }
+            $current[] = $address;
+        }
+    }
+
+    $wanted = array_map('inet_pton', array_map('strval', $ips));
+    sort($current);
+    sort($wanted);
+    return $current === $wanted;
+}
 
 /**
  * Execute a PowerDNS REST API request.
