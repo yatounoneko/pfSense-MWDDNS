@@ -467,4 +467,7 @@ return [
     'GitHub refused the request or its rate limit was reached. Retry later.' => 'GitHub 拒絕請求或已達使用頻率限制，請稍後重試。',
     'No published release was found.' => '未找到已公開的發佈版本。',
     'The release download exceeds the allowed size.' => '發佈包下載超出允許的大小。',
+    'Read the whole zone' => '讀取整個區域',
+    'Only needed for PowerDNS 4.9 with the gmysql backend: there the normal check does not see disabled records, so a disabled record of this hostname stays stored until the address changes. With this option every run downloads the whole zone. Up to about 1,000 records this is harmless; from about 10,000 records each run transfers several megabytes; with very large zones (about 50,000 records and more) the read may not finish in time, and the records are then written on every run as without the check.'
+        => '僅適用於使用 gmysql 後端的 PowerDNS 4.9：該版本的常規檢查看不到已停用的記錄，因此此主機名稱的已停用記錄會一直保留，直到位址變更。啟用此選項後，每次執行都會下載整個區域。約 1,000 筆記錄以內無影響；約 10,000 筆記錄起，每次執行會傳輸數 MB 資料；區域非常大時（約 50,000 筆記錄及以上），讀取可能無法及時完成，此時每次執行都會像沒有檢查時一樣寫入記錄。',
 ];
