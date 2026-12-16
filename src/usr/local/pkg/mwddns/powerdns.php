@@ -70,7 +70,7 @@ function mwddns_powerdns_fields(): array
             'label'  => mwddns_t('Read the whole zone'),
             'type'   => 'checkbox',
             'cvalue' => '1',
-            'help'   => mwddns_t('PowerDNS 4.9 can hide disabled records in filtered reads with gmysql, gpgsql or gsqlite3. Enable this to include them in the comparison. Reads the zone once per rule. If the read times out or exceeds 4 MiB, MWDDNS writes the records without comparing them.'),
+            'help'   => mwddns_t('On PowerDNS 4.9 and earlier, enable this if filtered reads omit disabled records (e.g. with gmysql, gpgsql or gsqlite3). PowerDNS 5.0 and later include them by default. MWDDNS reads the whole zone once per rule. If the read times out or exceeds 4 MiB, MWDDNS writes the records without comparing them.'),
         ],
     ];
 }
@@ -259,8 +259,8 @@ const MWDDNS_PDNS_MAX_LOOKUP_BYTES = 4 * 1024 * 1024;
  * Reads only use the time beyond MWDDNS_PDNS_WRITE_RESERVE_MS; when less is
  * left, nothing is read.
  *
- * In PowerDNS 4.9 the default gmysql, gpgsql and gsqlite3 lookup queries
- * exclude disabled records. The whole-zone list includes them.
+ * On PowerDNS 4.9 and earlier, filtered reads can omit disabled records
+ * (e.g. with gmysql, gpgsql or gsqlite3). The whole-zone list includes them.
  */
 function mwddns_pdns_read_rrsets(string $zoneUrl, string $apiKey, ?string $fqdn = null, ?string $type = null): ?array
 {

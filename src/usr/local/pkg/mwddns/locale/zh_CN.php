@@ -462,6 +462,6 @@ return [
     'No published release was found.' => '未找到已公开的发布版本。',
     'The release download exceeds the allowed size.' => '发布包下载超出允许的大小。',
     'Read the whole zone' => '读取整个区域',
-    'PowerDNS 4.9 can hide disabled records in filtered reads with gmysql, gpgsql or gsqlite3. Enable this to include them in the comparison. Reads the zone once per rule. If the read times out or exceeds 4 MiB, MWDDNS writes the records without comparing them.'
-        => 'PowerDNS 4.9 使用 gmysql、gpgsql 或 gsqlite3 时，按主机名和类型查询可能会忽略已禁用的记录。启用此选项后，每条规则会读取整个区域一次，将已禁用的记录纳入比较。如果读取超时或响应超过 4 MiB，MWDDNS 会跳过比较，直接写入记录。',
+    'On PowerDNS 4.9 and earlier, enable this if filtered reads omit disabled records (e.g. with gmysql, gpgsql or gsqlite3). PowerDNS 5.0 and later include them by default. MWDDNS reads the whole zone once per rule. If the read times out or exceeds 4 MiB, MWDDNS writes the records without comparing them.'
+        => '使用 PowerDNS 4.9 或更早版本时，如果按主机名和记录类型查询会忽略已禁用的记录（例如使用 gmysql、gpgsql 或 gsqlite3 时），建议启用此选项。PowerDNS 5.0 及更新版本默认会返回已禁用的记录。启用后，MWDDNS 会为每条规则读取整个区域一次。如果读取超时或响应超过 4 MiB，MWDDNS 会跳过比较，直接写入记录。',
 ];

@@ -236,11 +236,13 @@ Once packaged as a proper FreeBSD `.pkg`, the plugin will be installable from
 | API Key | Value of `api-key=` in `pdns.conf` |
 | Server ID | PowerDNS server identifier, almost always `localhost` |
 | Zone Name | Authoritative zone containing the hostname, e.g. `example.com` |
-| Read the whole zone | Off by default. Enable to detect disabled records that filtered reads omit. |
+| Read the whole zone | Off by default. Recommended for PowerDNS 4.9 and earlier when filtered reads omit disabled records. See below. |
 
 MWDDNS checks each configured A or AAAA record set before writing. When the addresses and TTL match and no disabled records are visible, it skips the PATCH for that set. This avoids unnecessary SOA serial changes on zones with `SOA-EDIT-API`.
 
-On PowerDNS 4.9, the default gmysql, gpgsql and gsqlite3 queries omit disabled records from filtered reads. A disabled record can therefore remain in storage even when the desired set is empty. To clean up those records, enable **Read the whole zone**. A single read per rule covers both A and AAAA. This can transfer much more data for large zones.
+On PowerDNS 4.9 and earlier, queries by hostname and record type can omit disabled records. For example, the default gmysql, gpgsql and gsqlite3 queries do this in PowerDNS 4.8 and 4.9. MWDDNS can then leave disabled records in storage even when the desired record set is empty. PowerDNS 5.0 and later include disabled records by default, so you can usually leave this option off.
+
+If filtered reads omit disabled records you want to remove, enable **Read the whole zone**. MWDDNS reads the zone once per rule to check both A and AAAA records. This can transfer much more data for large zones.
 
 Cron and gateway-triggered updates share **10 seconds of PowerDNS read time per run** across all rules. Each GET response is limited to **4 MiB**, including filtered reads. If a read fails, exceeds either limit or has less than a second available, MWDDNS sends the usual PATCH for the unchecked sets. This can raise the SOA serial even when the addresses are unchanged.
 
