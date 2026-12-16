@@ -24,6 +24,7 @@ define('MWDDNS_CRON_CMD',     '/usr/local/bin/php /usr/local/bin/mwddns_cron.php
 define('MWDDNS_CRON_MINUTE',  '*/5');
 define('MWDDNS_DNS_CACHE_TTL', 60);
 define('MWDDNS_OBSERVATION_TTL', 360);
+define('MWDDNS_BATCH_LOOKUP_MS', 10000);
 define('MWDDNS_DNS_CACHE_DIR', '/var/run/mwddns');
 define('MWDDNS_METADATA_FILE', MWDDNS_DNS_CACHE_DIR . '/metadata.json');
 define('MWDDNS_WATCHER_RC',   '/usr/local/etc/rc.d/mwddns_watcher');
@@ -1294,18 +1295,28 @@ function mwddns_update_all(?string $onlyInterface = null): array
     $results             = [];
     $normalizedInterface = mwddns_normalize_ifname($onlyInterface);
 
-    foreach ($rules as $id => $rule) {
-        if ($normalizedInterface !== null) {
-            $ruleInterfaces = mwddns_rule_interfaces($rule);
-            if (!in_array($normalizedInterface, $ruleInterfaces, true)) {
-                continue;
+    // The watcher gives the entire updater 120 s. Share one allowance for
+    // optional pre-write reads across rules, outside the per-rule deadline.
+    $previousBudget = $GLOBALS['mwddns_batch_lookup_ms'] ?? null;
+    $GLOBALS['mwddns_batch_lookup_ms'] = MWDDNS_BATCH_LOOKUP_MS;
+    try {
+        foreach ($rules as $id => $rule) {
+            if ($normalizedInterface !== null) {
+                $ruleInterfaces = mwddns_rule_interfaces($rule);
+                if (!in_array($normalizedInterface, $ruleInterfaces, true)) {
+                    continue;
+                }
             }
+
+            // update_rule also persists metadata while holding the operation lock.
+            $results[$id] = mwddns_update_rule($rule);
         }
-
-        $res          = mwddns_update_rule($rule);
-        $results[$id] = $res;
-
-        // Metadata is persisted by update_rule while holding the same operation lock.
+    } finally {
+        if ($previousBudget === null) {
+            unset($GLOBALS['mwddns_batch_lookup_ms']);
+        } else {
+            $GLOBALS['mwddns_batch_lookup_ms'] = $previousBudget;
+        }
     }
 
     return $results;

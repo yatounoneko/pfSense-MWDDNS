@@ -70,7 +70,7 @@ function mwddns_powerdns_fields(): array
             'label'  => mwddns_t('Read the whole zone'),
             'type'   => 'checkbox',
             'cvalue' => '1',
-            'help'   => mwddns_t('Only needed for PowerDNS 4.9 with the gmysql backend: there the normal check does not see disabled records, so a disabled record of this hostname stays stored until the address changes. With this option every run downloads the whole zone. Up to about 1,000 records this is harmless; from about 10,000 records each run transfers several megabytes; with very large zones (about 50,000 records and more) the read may not finish in time, and the records are then written on every run as without the check.'),
+            'help'   => mwddns_t('PowerDNS 4.9 can hide disabled records in filtered reads with gmysql, gpgsql or gsqlite3. Enable this to include them in the comparison. Reads the zone once per rule. If the read times out or exceeds 4 MiB, MWDDNS writes the records without comparing them.'),
         ],
     ];
 }
@@ -251,6 +251,7 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
 // a slow GET must not use the time the write needs.
 const MWDDNS_PDNS_WRITE_RESERVE_MS = 10000;
 const MWDDNS_PDNS_MIN_LOOKUP_MS    = 1000;
+const MWDDNS_PDNS_MAX_LOOKUP_BYTES = 4 * 1024 * 1024;
 
 /**
  * Read RRsets of the zone: one name and type, or the whole zone without them.
@@ -258,22 +259,32 @@ const MWDDNS_PDNS_MIN_LOOKUP_MS    = 1000;
  * Reads only use the time beyond MWDDNS_PDNS_WRITE_RESERVE_MS; when less is
  * left, nothing is read.
  *
- * PowerDNS 4.9 with the gmysql backend leaves disabled records out of the
- * filtered read (lookup), but not out of the whole-zone read (list). With the
- * filtered read a disabled record next to matching ones is not seen and stays
- * in storage, inactive, until the addresses change. PowerDNS 5 returns it in
- * both reads.
+ * In PowerDNS 4.9 the default gmysql, gpgsql and gsqlite3 lookup queries
+ * exclude disabled records. The whole-zone list includes them.
  */
 function mwddns_pdns_read_rrsets(string $zoneUrl, string $apiKey, ?string $fqdn = null, ?string $type = null): ?array
 {
     $lookupMs = mwddns_request_timeout_ms() - MWDDNS_PDNS_WRITE_RESERVE_MS;
+    if (isset($GLOBALS['mwddns_batch_lookup_ms'])) {
+        $lookupMs = min($lookupMs, $GLOBALS['mwddns_batch_lookup_ms']);
+    }
     if ($lookupMs < MWDDNS_PDNS_MIN_LOOKUP_MS) {
         return null;
     }
     if ($fqdn !== null) {
         $zoneUrl .= '?' . http_build_query(['rrset_name' => $fqdn, 'rrset_type' => $type]);
     }
-    $res = mwddns_pdns_request('GET', $zoneUrl, $apiKey, null, $lookupMs);
+    // Charge elapsed read time, including failures and JSON decoding. Time
+    // spent on writes or other providers does not consume this allowance.
+    $started = hrtime(true);
+    try {
+        $res = mwddns_pdns_request('GET', $zoneUrl, $apiKey, null, $lookupMs);
+    } finally {
+        if (isset($GLOBALS['mwddns_batch_lookup_ms'])) {
+            $elapsedMs = (int)ceil((hrtime(true) - $started) / 1000000);
+            $GLOBALS['mwddns_batch_lookup_ms'] = max(0, $GLOBALS['mwddns_batch_lookup_ms'] - $elapsedMs);
+        }
+    }
     if (!$res['ok'] || !is_array($res['data']['rrsets'] ?? null)) {
         return null;
     }
@@ -331,9 +342,20 @@ function mwddns_pdns_request(string $method, string $url, string $apiKey, ?array
     if ($timeoutMs <= 0) {
         return ['ok' => false, 'http' => 0, 'data' => [], 'error' => 'MWDDNS request deadline exceeded.'];
     }
+    $raw = '';
+    $isLookup = strtoupper($method) === 'GET';
     $ch = curl_init($url);
     curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
+        // Check every chunk before buffering it. A filtered GET can also
+        // return the entire zone, with no Content-Length to check up front.
+        CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$raw, $isLookup): int {
+            $bytes = strlen($chunk);
+            if ($isLookup && strlen($raw) + $bytes > MWDDNS_PDNS_MAX_LOOKUP_BYTES) {
+                return 0; // Abort the transfer. Never decode a partial response.
+            }
+            $raw .= $chunk;
+            return $bytes;
+        },
         CURLOPT_HTTPHEADER     => $headers,
         CURLOPT_TIMEOUT_MS     => $timeoutMs,
         CURLOPT_CONNECTTIMEOUT_MS => min(5000, $timeoutMs),
@@ -347,18 +369,18 @@ function mwddns_pdns_request(string $method, string $url, string $apiKey, ?array
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body));
     }
 
-    $raw  = curl_exec($ch);
+    $sent = curl_exec($ch);
     $http = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $err  = curl_error($ch);
     unset($ch); // PHP 8 uses CurlHandle objects; curl_close is deprecated in 8.5.
 
-    if ($err) {
-        return ['ok' => false, 'http' => 0, 'data' => [], 'error' => $err];
+    if ($sent === false || $err !== '') {
+        return ['ok' => false, 'http' => 0, 'data' => [], 'error' => $err ?: 'PowerDNS transfer failed.'];
     }
 
     // PowerDNS returns 204 No Content on a successful PATCH
     $ok   = ($http >= 200 && $http < 300);
-    $data = ($raw !== '' && $raw !== false) ? (json_decode($raw, true) ?? []) : [];
+    $data = $raw !== '' ? (json_decode($raw, true) ?? []) : [];
 
     return [
         'ok'    => $ok,

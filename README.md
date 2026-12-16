@@ -236,11 +236,13 @@ Once packaged as a proper FreeBSD `.pkg`, the plugin will be installable from
 | API Key | Value of `api-key=` in `pdns.conf` |
 | Server ID | PowerDNS server identifier, almost always `localhost` |
 | Zone Name | Authoritative zone containing the hostname, e.g. `example.com` |
-| Read the whole zone | Off by default. Only for PowerDNS 4.9 with gmysql, see below |
+| Read the whole zone | Off by default. Enable to detect disabled records that filtered reads omit. |
 
-MWDDNS reads the hostname's A and AAAA RRsets first and only sends a PATCH when the addresses or the TTL differ, so a zone with `SOA-EDIT-API` does not get a new serial on every run. If the read fails or takes too long, the RRset is written as before.
+MWDDNS checks each configured A or AAAA record set before writing. When the addresses and TTL match and no disabled records are visible, it skips the PATCH for that set. This avoids unnecessary SOA serial changes on zones with `SOA-EDIT-API`.
 
-PowerDNS 4.9 with the gmysql backend does not return disabled records in this read: a disabled record of the hostname next to the current addresses stays in storage, inactive, until the addresses change. PowerDNS 5 is not affected. If this matters, enable **Read the whole zone**: every run then downloads the whole zone, which does include disabled records. Rough guide: up to about 1,000 records this is harmless; from about 10,000 records each run transfers several megabytes; with about 50,000 records and more the read may not finish within the time left for it, and the records are then written on every run as without the check.
+On PowerDNS 4.9, the default gmysql, gpgsql and gsqlite3 queries omit disabled records from filtered reads. A disabled record can therefore remain in storage even when the desired set is empty. To clean up those records, enable **Read the whole zone**. A single read per rule covers both A and AAAA. This can transfer much more data for large zones.
+
+Cron and gateway-triggered updates share **10 seconds of PowerDNS read time per run** across all rules. Each GET response is limited to **4 MiB**, including filtered reads. If a read fails, exceeds either limit or has less than a second available, MWDDNS sends the usual PATCH for the unchecked sets. This can raise the SOA serial even when the addresses are unchanged.
 
 ---
 
