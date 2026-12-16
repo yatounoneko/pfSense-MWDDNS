@@ -236,6 +236,11 @@ Once packaged as a proper FreeBSD `.pkg`, the plugin will be installable from
 | API Key | Value of `api-key=` in `pdns.conf` |
 | Server ID | PowerDNS server identifier, almost always `localhost` |
 | Zone Name | Authoritative zone containing the hostname, e.g. `example.com` |
+| Read the whole zone | Off by default. Only for PowerDNS 4.9 with gmysql, see below |
+
+MWDDNS reads the hostname's A and AAAA RRsets first and only sends a PATCH when the addresses or the TTL differ, so a zone with `SOA-EDIT-API` does not get a new serial on every run. If the read fails or takes too long, the RRset is written as before.
+
+PowerDNS 4.9 with the gmysql backend does not return disabled records in this read: a disabled record of the hostname next to the current addresses stays in storage, inactive, until the addresses change. PowerDNS 5 is not affected. If this matters, enable **Read the whole zone**: every run then downloads the whole zone, which does include disabled records. Rough guide: up to about 1,000 records this is harmless; from about 10,000 records each run transfers several megabytes; with about 50,000 records and more the read may not finish within the time left for it, and the records are then written on every run as without the check.
 
 ---
 

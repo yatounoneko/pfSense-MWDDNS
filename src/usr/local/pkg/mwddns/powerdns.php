@@ -65,6 +65,13 @@ function mwddns_powerdns_fields(): array
             'placeholder' => mwddns_t('e.g. example.com'),
             'help'        => mwddns_t('The authoritative zone name in PowerDNS that contains the hostname to update. Do not include a trailing dot.'),
         ],
+        [
+            'key'    => 'pdns_full_zone_read',
+            'label'  => mwddns_t('Read the whole zone'),
+            'type'   => 'checkbox',
+            'cvalue' => '1',
+            'help'   => mwddns_t('Only needed for PowerDNS 4.9 with the gmysql backend: there the normal check does not see disabled records, so a disabled record of this hostname stays stored until the address changes. With this option every run downloads the whole zone. Up to about 1,000 records this is harmless; from about 10,000 records each run transfers several megabytes; with very large zones (about 50,000 records and more) the read may not finish in time, and the records are then written on every run as without the check.'),
+        ],
     ];
 }
 
@@ -171,7 +178,26 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
     $actions  = [];
     $anyError = false;
 
+    $url = $baseUrl . '/api/v1/servers/' . rawurlencode($serverId) . '/zones/' . rawurlencode($zoneId);
+
+    // One read of the whole zone serves all record types.
+    $zoneRrsets = ($rule['pdns_full_zone_read'] ?? '0') === '1'
+        ? mwddns_pdns_read_rrsets($url, $apiKey)
+        : false;
+
     foreach ($ipsByType as $type => $currentIPs) {
+        // PowerDNS raises the SOA serial on every PATCH of a zone with
+        // SOA-EDIT-API, even when nothing changed. Skip RRsets that match.
+        $rrsetsNow = ($rule['pdns_full_zone_read'] ?? '0') === '1'
+            ? $zoneRrsets
+            : mwddns_pdns_read_rrsets($url, $apiKey, $fqdn, $type);
+        if ($rrsetsNow !== null && mwddns_pdns_rrset_matches($rrsetsNow, $fqdn, $type, array_keys($currentIPs), $ttl)) {
+            foreach (array_keys($currentIPs) as $ip) {
+                $actions[] = ['action' => 'unchanged', 'ip' => $ip, 'type' => $type, 'ok' => true, 'error' => ''];
+            }
+            continue;
+        }
+
         // Build the records array: all current IPs become the new RRset content
         $records = [];
         foreach (array_keys($currentIPs) as $ip) {
@@ -188,16 +214,21 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
         ];
     }
 
-    if (empty($rrsets)) {
+    if (empty($ipsByType)) {
         return ['ok' => false, 'message' => 'No RRsets to update.', 'actions' => []];
     }
+    if (empty($rrsets)) {
+        return ['ok' => true, 'message' => 'Records already up to date.', 'actions' => $actions];
+    }
 
-    $url = $baseUrl . '/api/v1/servers/' . rawurlencode($serverId) . '/zones/' . rawurlencode($zoneId);
     $res = mwddns_pdns_request('PATCH', $url, $apiKey, ['rrsets' => $rrsets]);
 
     if (!$res['ok']) {
         // Mark all pre-logged actions as failed
         foreach ($actions as &$a) {
+            if ($a['action'] === 'unchanged') {
+                continue;
+            }
             $a['ok']    = false;
             $a['error'] = $res['error'];
         }
@@ -216,11 +247,76 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
  * Internal PowerDNS HTTP API helpers
  * ========================================================= */
 
+// Time a lookup must leave for the PATCH. A WebGUI update has 20 s in all;
+// a slow GET must not use the time the write needs.
+const MWDDNS_PDNS_WRITE_RESERVE_MS = 10000;
+const MWDDNS_PDNS_MIN_LOOKUP_MS    = 1000;
+
+/**
+ * Read RRsets of the zone: one name and type, or the whole zone without them.
+ * Returns null when they cannot be read, so the caller writes.
+ * Reads only use the time beyond MWDDNS_PDNS_WRITE_RESERVE_MS; when less is
+ * left, nothing is read.
+ *
+ * PowerDNS 4.9 with the gmysql backend leaves disabled records out of the
+ * filtered read (lookup), but not out of the whole-zone read (list). With the
+ * filtered read a disabled record next to matching ones is not seen and stays
+ * in storage, inactive, until the addresses change. PowerDNS 5 returns it in
+ * both reads.
+ */
+function mwddns_pdns_read_rrsets(string $zoneUrl, string $apiKey, ?string $fqdn = null, ?string $type = null): ?array
+{
+    $lookupMs = mwddns_request_timeout_ms() - MWDDNS_PDNS_WRITE_RESERVE_MS;
+    if ($lookupMs < MWDDNS_PDNS_MIN_LOOKUP_MS) {
+        return null;
+    }
+    if ($fqdn !== null) {
+        $zoneUrl .= '?' . http_build_query(['rrset_name' => $fqdn, 'rrset_type' => $type]);
+    }
+    $res = mwddns_pdns_request('GET', $zoneUrl, $apiKey, null, $lookupMs);
+    if (!$res['ok'] || !is_array($res['data']['rrsets'] ?? null)) {
+        return null;
+    }
+    return $res['data']['rrsets'];
+}
+
+/**
+ * Check whether an RRset already has exactly the wanted addresses and TTL.
+ * $rrsets may hold other names and types too (whole zone, or a server that
+ * ignores the filter); only the wanted name and type count.
+ */
+function mwddns_pdns_rrset_matches(array $rrsets, string $fqdn, string $type, array $ips, int $ttl): bool
+{
+    $current = [];
+    foreach ($rrsets as $rrset) {
+        if (strcasecmp((string)($rrset['name'] ?? ''), $fqdn) !== 0 || ($rrset['type'] ?? '') !== $type) {
+            continue;
+        }
+        if ((int)($rrset['ttl'] ?? 0) !== $ttl) {
+            return false;
+        }
+        foreach ($rrset['records'] ?? [] as $record) {
+            $address = @inet_pton((string)($record['content'] ?? ''));
+            if (!empty($record['disabled']) || $address === false) {
+                return false;
+            }
+            $current[] = $address;
+        }
+    }
+
+    $wanted = array_map('inet_pton', array_map('strval', $ips));
+    // Packed addresses are binary strings; the default sort may compare
+    // numeric-looking ones as numbers and keep ties in input order.
+    sort($current, SORT_STRING);
+    sort($wanted, SORT_STRING);
+    return $current === $wanted;
+}
+
 /**
  * Execute a PowerDNS REST API request.
  * Returns: ['ok' => bool, 'http' => int, 'data' => array, 'error' => string]
  */
-function mwddns_pdns_request(string $method, string $url, string $apiKey, ?array $body = null): array
+function mwddns_pdns_request(string $method, string $url, string $apiKey, ?array $body = null, ?int $maxMs = null): array
 {
     $headers = [
         'X-API-Key: ' . $apiKey,
@@ -229,6 +325,9 @@ function mwddns_pdns_request(string $method, string $url, string $apiKey, ?array
     ];
 
     $timeoutMs = mwddns_request_timeout_ms();
+    if ($maxMs !== null) {
+        $timeoutMs = min($timeoutMs, $maxMs);
+    }
     if ($timeoutMs <= 0) {
         return ['ok' => false, 'http' => 0, 'data' => [], 'error' => 'MWDDNS request deadline exceeded.'];
     }
