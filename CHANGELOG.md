@@ -3,6 +3,13 @@
 Release notes and maintenance history for pfSense-MWDDNS.
 See [README.md](README.md) for installation, usage and current operational guidance.
 
+## 1.1.8 release
+
+- Skip PowerDNS writes when the requested A or AAAA records and TTL already match. This reduces unnecessary SOA serial changes. Thanks to @psych0d0g for the provider update in #12.
+- Allow one whole-zone read per rule when filters omit disabled records. Keep this option off by default.
+- Share 10 seconds of optional PowerDNS reads across each cron or gateway-triggered run. Limit each GET to 4 MiB and release the previous filtered result before reading the next record type.
+- Use only complete HTTP 200 lookup results for comparison. When a lookup fails, returns partial content or exceeds a limit, write the unchecked record sets as before.
+
 ## 1.1.7 release
 
 - Hide routine healthy/updating Watcher banners on the rules page and dashboard widget. Keep all attention-state warnings and the full Debug health snapshot.
