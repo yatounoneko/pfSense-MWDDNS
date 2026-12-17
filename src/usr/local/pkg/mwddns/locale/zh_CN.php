@@ -462,6 +462,6 @@ return [
     'No published release was found.' => '未找到已公开的发布版本。',
     'The release download exceeds the allowed size.' => '发布包下载超出允许的大小。',
     'Read the whole zone' => '读取整个区域',
-    'Only needed for PowerDNS 4.9 with the gmysql backend: there the normal check does not see disabled records, so a disabled record of this hostname stays stored until the address changes. With this option every run downloads the whole zone. Up to about 1,000 records this is harmless; from about 10,000 records each run transfers several megabytes; with very large zones (about 50,000 records and more) the read may not finish in time, and the records are then written on every run as without the check.'
-        => '仅适用于使用 gmysql 后端的 PowerDNS 4.9：该版本的常规检查看不到已禁用的记录，因此此主机名的已禁用记录会一直保留，直到地址变化。启用此选项后，每次运行都会下载整个区域。约 1,000 条记录以内无影响；约 10,000 条记录起，每次运行会传输数 MB 数据；区域非常大时（约 50,000 条记录及以上），读取可能无法及时完成，此时每次运行都会像没有检查时一样写入记录。',
+    'On PowerDNS 4.9 and earlier, enable this if filtered reads omit disabled records (e.g. with gmysql, gpgsql or gsqlite3). PowerDNS 5.0 and later include them by default. MWDDNS reads the whole zone once per rule. If the read times out or exceeds 4 MiB, MWDDNS writes the records without comparing them.'
+        => '使用 PowerDNS 4.9 或更早版本时，如果按主机名和记录类型查询会忽略已禁用的记录（例如使用 gmysql、gpgsql 或 gsqlite3 时），建议启用此选项。PowerDNS 5.0 及更新版本默认会返回已禁用的记录。启用后，MWDDNS 会为每条规则读取整个区域一次。如果读取超时或响应超过 4 MiB，MWDDNS 会跳过比较，直接写入记录。',
 ];

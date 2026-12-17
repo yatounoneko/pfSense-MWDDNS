@@ -8,7 +8,7 @@ same hostname at once. MWDDNS solves that: each rule watches as many WAN
 interfaces as you like and maintains one record per interface address. It runs
 independently of the built-in DDNS service.
 
-Current version: **1.1.7** &nbsp;•&nbsp; License: **Apache-2.0** &nbsp;•&nbsp;
+Current version: **1.1.8** &nbsp;•&nbsp; License: **Apache-2.0** &nbsp;•&nbsp;
 [Changelog](CHANGELOG.md)
 
 **Dashboard widget**
@@ -236,11 +236,15 @@ Once packaged as a proper FreeBSD `.pkg`, the plugin will be installable from
 | API Key | Value of `api-key=` in `pdns.conf` |
 | Server ID | PowerDNS server identifier, almost always `localhost` |
 | Zone Name | Authoritative zone containing the hostname, e.g. `example.com` |
-| Read the whole zone | Off by default. Only for PowerDNS 4.9 with gmysql, see below |
+| Read the whole zone | Off by default. Recommended for PowerDNS 4.9 and earlier when filtered reads omit disabled records. See below. |
 
-MWDDNS reads the hostname's A and AAAA RRsets first and only sends a PATCH when the addresses or the TTL differ, so a zone with `SOA-EDIT-API` does not get a new serial on every run. If the read fails or takes too long, the RRset is written as before.
+MWDDNS checks each configured A or AAAA record set before writing. When the addresses and TTL match and no disabled records are visible, it skips the PATCH for that set. This avoids unnecessary SOA serial changes on zones with `SOA-EDIT-API`.
 
-PowerDNS 4.9 with the gmysql backend does not return disabled records in this read: a disabled record of the hostname next to the current addresses stays in storage, inactive, until the addresses change. PowerDNS 5 is not affected. If this matters, enable **Read the whole zone**: every run then downloads the whole zone, which does include disabled records. Rough guide: up to about 1,000 records this is harmless; from about 10,000 records each run transfers several megabytes; with about 50,000 records and more the read may not finish within the time left for it, and the records are then written on every run as without the check.
+On PowerDNS 4.9 and earlier, queries by hostname and record type can omit disabled records. For example, the default gmysql, gpgsql and gsqlite3 queries do this in PowerDNS 4.8 and 4.9. MWDDNS can then leave disabled records in storage even when the desired record set is empty. PowerDNS 5.0 and later include disabled records by default, so you can usually leave this option off.
+
+If filtered reads omit disabled records you want to remove, enable **Read the whole zone**. MWDDNS reads the zone once per rule to check both A and AAAA records. This can transfer much more data for large zones.
+
+Cron and gateway-triggered updates share **10 seconds of PowerDNS read time per run** across all rules. Each GET response is limited to **4 MiB**, including filtered reads. If a read fails, exceeds either limit or has less than a second available, MWDDNS sends the usual PATCH for the unchecked sets. This can raise the SOA serial even when the addresses are unchanged.
 
 ---
 
