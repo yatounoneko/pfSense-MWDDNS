@@ -188,6 +188,9 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
     foreach ($ipsByType as $type => $currentIPs) {
         // PowerDNS raises the SOA serial on every PATCH of a zone with
         // SOA-EDIT-API, even when nothing changed. Skip RRsets that match.
+        // Some servers return the whole zone for each filtered GET. Release
+        // the previous result before decoding the next one.
+        unset($rrsetsNow);
         $rrsetsNow = ($rule['pdns_full_zone_read'] ?? '0') === '1'
             ? $zoneRrsets
             : mwddns_pdns_read_rrsets($url, $apiKey, $fqdn, $type);
@@ -285,7 +288,8 @@ function mwddns_pdns_read_rrsets(string $zoneUrl, string $apiKey, ?string $fqdn 
             $GLOBALS['mwddns_batch_lookup_ms'] = max(0, $GLOBALS['mwddns_batch_lookup_ms'] - $elapsedMs);
         }
     }
-    if (!$res['ok'] || !is_array($res['data']['rrsets'] ?? null)) {
+    // A partial response cannot establish that an RRset is complete.
+    if (!$res['ok'] || $res['http'] !== 200 || !is_array($res['data']['rrsets'] ?? null)) {
         return null;
     }
     return $res['data']['rrsets'];
