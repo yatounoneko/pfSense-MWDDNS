@@ -76,9 +76,9 @@ function mwddns_cloudflare_validate(array $post, array &$errors): bool
  * $ipsByType  – ['A' => ['1.2.3.4'=>true, …], 'AAAA' => ['::1'=>true, …]]
  * $rule       – saved rule array from config.xml
  *
- * Returns: ['ok' => bool, 'message' => string, 'actions' => [...]]
+ * Returns: ['ok' => bool, 'message' => string, 'actions' => [...], 'synced_types' => [...]]
  */
-function mwddns_cloudflare_update(array $ipsByType, array $rule): array
+function mwddns_cloudflare_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = []): array
 {
     $token   = $rule['token']   ?? '';
     $zone_id = $rule['zone_id'] ?? '';
@@ -96,14 +96,14 @@ function mwddns_cloudflare_update(array $ipsByType, array $rule): array
     }
 
     $actions  = [];
-    $anyError = false;
+    $failed = [];
 
     foreach ($ipsByType as $type => $currentIPs) {
         $cfRecords = mwddns_cf_list_records($token, $zone_id, $host, $type);
         if ($cfRecords === null) {
-            $actions[] = ['action' => 'error', 'ip' => '', 'ok' => false,
+            $actions[] = ['action' => 'error', 'ip' => '', 'type' => $type, 'ok' => false,
                           'error' => "Failed to fetch {$type} records from Cloudflare."];
-            $anyError = true;
+            $failed[$type] = true;
             continue;
         }
 
@@ -119,6 +119,10 @@ function mwddns_cloudflare_update(array $ipsByType, array $rule): array
         foreach (array_keys($currentIPs) as $ip) {
             $key = mwddns_cf_ip_key((string)$ip);
             if (isset($cfMap[$key])) {
+                if (isset($held[$type][$key])) {
+                    unset($cfMap[$key]);
+                    continue;
+                }
                 $res = mwddns_cf_update_record($token, $zone_id, $cfMap[$key]['id'], $ip, $ttl, $proxied);
                 $actions[] = ['action' => 'updated', 'ip' => $ip, 'type' => $type, 'ok' => $res['ok'], 'error' => $res['error']];
                 unset($cfMap[$key]);
@@ -127,7 +131,7 @@ function mwddns_cloudflare_update(array $ipsByType, array $rule): array
                 $actions[] = ['action' => 'created', 'ip' => $ip, 'type' => $type, 'ok' => $res['ok'], 'error' => $res['error']];
             }
             if (!$res['ok']) {
-                $anyError = true;
+                $failed[$type] = true;
                 $upsertsOK = false;
             }
         }
@@ -138,19 +142,23 @@ function mwddns_cloudflare_update(array $ipsByType, array $rule): array
             continue;
         }
 
-        foreach ($cfMap as $old) {
+        foreach ($cfMap as $key => $old) {
+            if (isset($removeOnly[$type]) && !isset($removeOnly[$type][$key])) {
+                continue;
+            }
             $res = mwddns_cf_delete_record($token, $zone_id, $old['id']);
             $actions[] = ['action' => 'deleted', 'ip' => $old['ip'], 'type' => $type, 'ok' => $res['ok'], 'error' => $res['error']];
             if (!$res['ok']) {
-                $anyError = true;
+                $failed[$type] = true;
             }
         }
     }
 
     return [
-        'ok'      => !$anyError,
-        'message' => $anyError ? 'One or more Cloudflare API calls failed.' : 'Records updated successfully.',
+        'ok'      => !$failed,
+        'message' => $failed ? 'One or more Cloudflare API calls failed.' : 'Records updated successfully.',
         'actions' => $actions,
+        'synced_types' => array_keys(array_diff_key($ipsByType, $failed)),
     ];
 }
 

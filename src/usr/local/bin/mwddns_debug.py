@@ -57,6 +57,7 @@ FUNCTIONS = {
     "parse_config", "config_read_file", "write_config", "curl_close",
     "get_interface_ip", "get_interface_ipv6", "get_dpinger_status",
     "return_gateways_array", "mwddns_collect_ips_for_rule",
+    "mwddns_plan_rule_update", "mwddns_wan_target", "mwddns_wan_ip", "mwddns_published_after_update",
     "mwddns_update_all", "mwddns_update_rule", "mwddns_reload_config",
 }
 FILES = {
