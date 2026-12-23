@@ -43,7 +43,7 @@ Current version: **1.1.8** &nbsp;•&nbsp; License: **Apache-2.0** &nbsp;•&nbs
 ## Features
 
 - **Multi-WAN by design.** Each rule watches multiple WAN interfaces at once and maintains one A/AAAA record per interface address.
-- **Dual stack.** Choose A, AAAA or both per rule. Interfaces without the requested address type are silently skipped.
+- **Dual stack.** Choose A, AAAA or both per rule. MWDDNS evaluates each WAN separately for IPv4 and IPv6.
 - **Pluggable providers.** Cloudflare, Alibaba Cloud DNS (International and China), Alibaba Cloud ESA, PowerDNS.
 - **Per-rule configuration.** Name, hostname, TTL, interfaces and record types, plus provider-specific fields.
 - **Portal / status page** at *Services > Multi-WAN DDNS*, showing name, provider, hostname and per-interface IPv4/IPv6 with colour indicators.
@@ -187,6 +187,26 @@ Once packaged as a proper FreeBSD `.pkg`, the plugin will be installable from
 4. Click **Save**. The cron job syncs records within 5 minutes.
 5. To sync immediately, re-open the rule and click **Force Update**.
 
+### Gateway status and DNS updates
+
+| WAN status | What happens to its address |
+|---|---|
+| Online | Publish the current address. |
+| Down or administratively disabled | Remove the address unless another WAN still uses it. |
+| Unknown | Keep the last successfully synced address for this WAN and record type. If it was already removed, leave it out. |
+
+For example, if WAN 1 has no monitoring report, WAN 2 changes IP and WAN 3
+stays online, only WAN 2's address changes. The update message identifies
+the uncertain WAN. If every WAN is uncertain for a record type, MWDDNS
+leaves that type untouched.
+
+MWDDNS stores the history in `/var/run/mwddns/metadata.json` for each rule
+definition. After a reboot, a rule edit or the first upgrade to this feature,
+an unknown WAN may have no history. MWDDNS can still publish known addresses,
+but it only removes old addresses it can attribute to a known WAN. Other
+records may remain until monitoring recovers. DNS record order cannot tell
+MWDDNS which WAN owns an address.
+
 ### Cloudflare
 
 | Field | Description |
@@ -244,7 +264,11 @@ On PowerDNS 4.9 and earlier, queries by hostname and record type can omit disabl
 
 If filtered reads omit disabled records you want to remove, enable **Read the whole zone**. MWDDNS reads the zone once per rule to check both A and AAAA records. This can transfer much more data for large zones.
 
-Cron and gateway-triggered updates share **10 seconds of PowerDNS read time per run** across all rules. Each GET response is limited to **4 MiB**, including filtered reads. If a read fails, exceeds either limit or has less than a second available, MWDDNS sends the usual PATCH for the unchecked sets. This can raise the SOA serial even when the addresses are unchanged.
+Cron and gateway-triggered updates share **10 seconds of PowerDNS read time per run** across all rules. Each GET response is limited to **4 MiB**, including filtered reads. If a read fails, exceeds either limit or has less than a second available, MWDDNS sends the usual PATCH for sets with a complete list of desired addresses. This can raise the SOA serial even when the addresses are unchanged.
+
+When an unknown WAN has no history, MWDDNS needs a successful read to retain
+unassigned addresses during replacement. If that read fails, it skips the
+affected record type and reports an error.
 
 ---
 
@@ -405,18 +429,10 @@ fields default to `cloudflare` and `A` respectively.
 
 ### Sync algorithm
 
-For each update cycle the dispatcher collects IPs grouped by record type
-(`['A' => ['1.2.3.4' => true, …], 'AAAA' => ['2001:db8::1' => true, …]]`), then
-for **each configured record type**:
-
-1. Collect current addresses from all selected interfaces for that type.
-2. Fetch existing records of that type from the DNS provider.
-3. **Update** records whose address matches a current WAN address, keeping TTL and settings in sync.
-4. **Create** records for addresses that have none.
-5. **Delete** records whose address no longer appears on any monitored interface.
-
-DNS therefore reflects exactly the current set of WAN addresses for each type,
-with A and AAAA handled independently.
+1. Evaluate [gateway status](#gateway-status-and-dns-updates) for each WAN and record type. Treat a missing interface, uncertain gateway mapping or unavailable monitored address as unknown.
+2. Combine current and retained addresses. Two WANs can share one DNS address while keeping separate histories.
+3. Sync each record type through the provider. Limit deletions when ownership is uncertain.
+4. Save only provider-confirmed changes. A failed AAAA update does not discard a successful A update. For Cloudflare and AliDNS, individual writes can succeed even when another address of the same type fails.
 
 ### Source tree
 
@@ -461,15 +477,22 @@ install.sh                            # Manual install / uninstall helper
 2. Implement the three contract functions:
    - `mwddns_{key}_fields(): array` — field definitions for the edit UI.
    - `mwddns_{key}_validate(array $post, array &$errors): bool` — validate provider-specific POST fields.
-   - `mwddns_{key}_update(array $ipsByType, array $rule): array` — perform the sync and return `['ok', 'message', 'actions']`.
+   - `mwddns_{key}_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = []): array` — sync records and return `ok`, `message` and `actions`. On partial success, return `synced_types` listing only fully synced types.
 3. Register the provider in `mwddns_get_providers()` inside `mwddns.inc`.
 4. Add the new file to `install.sh`, `mwddns.xml`, and the reviewed-source allowlist in `.gitignore`.
 
 `$ipsByType` has the shape `['A' => ['1.2.3.4' => true, …], 'AAAA' => ['::1' => true, …]]`.
-Known-empty types are included as empty arrays so stale RRsets can be deleted.
-Types with uncertain monitoring are omitted entirely and **must remain
-untouched**. The provider must loop over `$ipsByType` and handle each type
-independently.
+Leave omitted types untouched. An empty address set requests removal of stale
+records, subject to the same deletion limits as a nonempty set.
+
+- `$held` lists retained addresses already included in `$ipsByType`.
+- Report confirmed individual writes in `actions` with their type, address,
+  operation and success flag. Use `cleared_types` for a family that the
+  provider removed when it could not publish the requested addresses.
+- If `isset($removeOnly[$type])`, delete **only** addresses in that set.
+  An empty set forbids all deletions for the type. Providers replacing an
+  entire record set must merge existing addresses first or skip that type
+  if the read fails.
 
 ---
 

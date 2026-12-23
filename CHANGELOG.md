@@ -3,6 +3,11 @@
 Release notes and maintenance history for pfSense-MWDDNS.
 See [README.md](README.md) for installation, usage and current operational guidance.
 
+## Unreleased
+
+- Keep the last successfully synced address of a WAN with unknown gateway status while updating other WANs in the same rule. Track A and AAAA separately.
+- Protect unassigned DNS addresses when WAN history is unavailable. Resume normal cleanup once the WAN status is known.
+
 ## 1.1.8 release
 
 - Skip PowerDNS writes when the requested A or AAAA records and TTL already match. This reduces unnecessary SOA serial changes. Thanks to @psych0d0g for the provider update in #12.

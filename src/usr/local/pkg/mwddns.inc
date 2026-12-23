@@ -9,11 +9,14 @@
  * Each provider file must export:
  *   mwddns_{key}_fields()    – field definitions for the edit UI
  *   mwddns_{key}_validate()  – validate provider-specific POST data
- *   mwddns_{key}_update(array $ipsByType, array $rule)
+ *   mwddns_{key}_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = [])
  *                            – sync A/AAAA records; $ipsByType has the shape
  *                              ['A' => ['1.2.3.4'=>true, …], 'AAAA' => ['::1'=>true, …]]
  *                              Only keys for configured/available record types are present.
- *                              Returns ['ok'=>bool, 'message'=>string, 'actions'=>[…]]
+ *                              A key in $removeOnly limits deletions for that type.
+ *                              $held lists retained addresses already in $ipsByType.
+ *                              Return ok, message, actions and, on partial success,
+ *                              the synced_types or cleared_types confirmed by the provider.
  *
  * Uses capability-based pfSense config/gateway APIs; see the compatibility report.
  */
@@ -436,7 +439,10 @@ function mwddns_save_rules(array $rules, ?string $expectedRevision = null): void
             mwddns_log('Configuration write failed: ' . get_class($e), LOG_ERR);
             throw new RuntimeException('Configuration could not be saved. No DNS update was started.', 0, $e);
         }
-        // Metadata uses definition fingerprints; reindexing cannot mislabel rules.
+        // Forget retired definitions so reverting an edit or re-creating a rule
+        // cannot publish stale addresses saved before it was removed.
+        $active = array_fill_keys(array_map('mwddns_rule_key', $definitions), true);
+        mwddns_mutate_metadata(static fn(array $metadata): array => array_intersect_key($metadata, $active));
     });
 }
 
@@ -463,7 +469,8 @@ function mwddns_delete_rule(int $id, ?string $expectedRevision = null): void
 /**
  * Read the full metadata map from the state file.
  * Returns an array keyed by definition fingerprint, each entry having
- * 'last_updated' and 'last_status'.  Returns [] when no file exists.
+ * 'last_updated', 'last_status' and optional 'published_ips' by type and WAN.
+ * Returns [] when no file exists.
  */
 function mwddns_get_metadata(): array
 {
@@ -566,14 +573,23 @@ function mwddns_set_metadata_for_rule(array $rule, array $data): void
  * Interface helpers
  * ========================================================= */
 
+/** Use the same validated, canonical key for live addresses and saved WAN history. */
+function mwddns_wan_ip($ip, string $type): ?string
+{
+    if (!is_string($ip) || !mwddns_is_ip_of_type($ip, $type)) {
+        return null;
+    }
+    $ip = inet_ntop(inet_pton($ip));
+    return $ip === '0.0.0.0' || $ip === '::' ? null : $ip;
+}
+
 /**
  * Return the current IPv4 address of a pfSense interface key
  * (e.g. 'wan', 'opt1').  Returns null when no address is available.
  */
 function mwddns_get_interface_ip(string $ifname): ?string
 {
-    $ip = get_interface_ip($ifname);
-    return (is_string($ip) && $ip !== '0.0.0.0' && mwddns_is_ip_of_type($ip, 'A')) ? $ip : null;
+    return mwddns_wan_ip(get_interface_ip($ifname), 'A');
 }
 
 /**
@@ -582,8 +598,7 @@ function mwddns_get_interface_ip(string $ifname): ?string
  */
 function mwddns_get_interface_ipv6(string $ifname): ?string
 {
-    $ip = get_interface_ipv6($ifname);
-    return (is_string($ip) && $ip !== '::' && mwddns_is_ip_of_type($ip, 'AAAA')) ? $ip : null;
+    return mwddns_wan_ip(get_interface_ipv6($ifname), 'AAAA');
 }
 
 /**
@@ -766,64 +781,128 @@ function mwddns_select_gateway(string $ifname, string $family, array $gateways):
     return count($candidates) === 1 ? reset($candidates) : null;
 }
 
-/**
- * Empty type => confirmed empty desired RRset (deletion remains supported).
- * Omitted type => uncertain monitoring; preserve that whole remote RRset.
- */
-function mwddns_collect_ips_for_rule(array $recordTypes, array $rule, ?array &$uncertainTypes = null): array
+/** Return [address or confirmed absence, reason if the observation is uncertain]. */
+function mwddns_wan_target(string $ifname, string $type, array $gateways, array $statuses, ?string $previous): array
 {
     global $config;
-    $ipsByType = array_fill_keys($recordTypes, []);
-    $uncertainTypes = [];
-    $interfaces = mwddns_rule_interfaces($rule);
-    if (empty($interfaces)) {
-        foreach ($recordTypes as $type) {
-            $uncertainTypes[$type][] = 'No interfaces configured';
-        }
-        return [];
+    if (!isset($config['interfaces'][$ifname])) {
+        return [null, 'interface is missing'];
     }
+    if (!isset($config['interfaces'][$ifname]['enable'])) {
+        return [null, null];
+    }
+    $ip = $type === 'A' ? mwddns_get_interface_ip($ifname) : mwddns_get_interface_ipv6($ifname);
+    $gw = mwddns_select_gateway($ifname, $type === 'A' ? 'inet' : 'inet6', $gateways);
+    if ($gw === null) {
+        // A configured DHCP WAN can lose both its address and gateway during startup.
+        $iface = $config['interfaces'][$ifname];
+        $configured = !empty($iface[$type === 'A' ? 'ipaddr' : 'ipaddrv6']) ||
+            !empty($iface[$type === 'A' ? 'gateway' : 'gatewayv6']);
+        $unused = !$configured && $ip === null && $previous === null;
+        return [null, $unused ? null : 'gateway mapping is unknown'];
+    }
+    if (isset($gw['disabled']) || isset($gw['force_down'])) {
+        return [null, null];
+    }
+    if (isset($gw['monitor_disable'])) {
+        return [$ip, null];
+    }
+    $state = $statuses[$gw['name']] ?? 'unknown';
+    if ($state === 'down') {
+        return [null, null];
+    }
+    if ($state !== 'online') {
+        return [null, 'gateway monitoring is unknown'];
+    }
+    return [$ip, $ip === null ? 'monitored interface address is unavailable' : null];
+}
+
+/**
+ * Keep ownership until after the per-WAN decision. A saved null means the
+ * provider already removed that WAN. A missing key means we cannot identify
+ * its old address, so only known peers' previous addresses may be removed.
+ */
+function mwddns_plan_rule_update(array $recordTypes, array $rule, array $published): array
+{
+    $interfaces = mwddns_rule_interfaces($rule);
     $gateways = mwddns_gateway_definitions();
     $statuses = mwddns_get_gateway_statuses(mwddns_get_gateway_thresholds());
-    foreach ($interfaces as $ifname) {
-        foreach ($recordTypes as $type) {
-            if (!isset($config['interfaces'][$ifname])) {
-                $uncertainTypes[$type][] = $ifname . ': interface is missing';
-                continue;
-            }
-            if (!isset($config['interfaces'][$ifname]['enable'])) {
-                continue; // Explicit administrative disable is not a monitoring error.
-            }
-            $ip = $type === 'A' ? mwddns_get_interface_ip($ifname) : mwddns_get_interface_ipv6($ifname);
-            $gw = mwddns_select_gateway($ifname, $type === 'A' ? 'inet' : 'inet6', $gateways);
-            if ($gw === null) {
-                if ($ip !== null) {
-                    $uncertainTypes[$type][] = $ifname . ': gateway mapping is unknown';
+    $ipsByType = $next = $removeOnly = $held = $warnings = [];
+    foreach ($recordTypes as $type) {
+        $history = is_array($published[$type] ?? null) ? $published[$type] : [];
+        $targets = $oldPeers = [];
+        $hasPeer = $missingHistory = false;
+        foreach ($interfaces as $ifname) {
+            $old = mwddns_wan_ip($history[$ifname] ?? null, $type);
+            [$ip, $reason] = mwddns_wan_target($ifname, $type, $gateways, $statuses, $old);
+            if ($reason === null) {
+                $hasPeer = true;
+                $targets[$ifname] = $ip;
+                if ($old !== null) {
+                    $oldPeers[$old] = true;
                 }
-                continue; // No address of this family and no gateway: not applicable.
-            }
-            if (isset($gw['disabled']) || isset($gw['force_down'])) {
-                continue;
-            }
-            $unmonitored = isset($gw['monitor_disable']);
-            $state = $unmonitored ? 'online' : ($statuses[$gw['name']] ?? 'unknown');
-            if ($state === 'down') {
-                continue;
-            }
-            if ($state !== 'online') {
-                $uncertainTypes[$type][] = $ifname . ': gateway monitoring is unknown';
-                continue;
-            }
-            if ($ip !== null) {
-                $ipsByType[$type][$ip] = true;
-            } elseif (!$unmonitored) {
-                $uncertainTypes[$type][] = $ifname . ': monitored interface address is unavailable';
+            } elseif ($old !== null || (array_key_exists($ifname, $history) && $history[$ifname] === null)) {
+                $warnings[] = "{$type}: {$ifname}: {$reason} (keeping last synced state)";
+                $targets[$ifname] = $old;
+                if ($old !== null) {
+                    $held[$type][$old] = true;
+                }
+            } else {
+                $warnings[] = "{$type}: {$ifname}: {$reason} (no history, keeping unassigned records)";
+                $missingHistory = true;
             }
         }
+        if (!$hasPeer) {
+            continue; // Nothing reliable to change in this family.
+        }
+        $next[$type] = $targets;
+        $ipsByType[$type] = array_fill_keys(array_filter($targets), true);
+        if ($missingHistory) {
+            $removeOnly[$type] = array_diff_key($oldPeers, $ipsByType[$type]);
+        }
     }
-    foreach (array_keys($uncertainTypes) as $type) {
-        unset($ipsByType[$type]);
+    return compact('ipsByType', 'next', 'removeOnly', 'held', 'warnings');
+}
+
+/** Advance only provider-confirmed state, including individual writes in a failed batch. */
+function mwddns_published_after_update(array $published, array $next, array $result): array
+{
+    $synced = $result['synced_types'] ?? (!empty($result['ok']) ? array_keys($next) : []);
+    foreach ($next as $type => $targets) {
+        if (in_array($type, $result['cleared_types'] ?? [], true)) {
+            $published[$type] = array_fill_keys(array_keys($targets), null);
+            continue;
+        }
+        if (in_array($type, $synced, true)) {
+            $published[$type] = $targets;
+            continue;
+        }
+        // Cloudflare and AliDNS can confirm one WAN's write before a peer fails.
+        $written = $deleted = [];
+        foreach ($result['actions'] ?? [] as $action) {
+            if (empty($action['ok']) || ($action['type'] ?? '') !== $type) {
+                continue;
+            }
+            $ip = mwddns_wan_ip($action['ip'] ?? null, $type);
+            if ($ip === null) {
+                continue;
+            }
+            if ($action['action'] === 'deleted') {
+                $deleted[$ip] = true;
+            } elseif (in_array($action['action'], ['created', 'updated'], true)) {
+                $written[$ip] = true;
+            }
+        }
+        $history = is_array($published[$type] ?? null) ? $published[$type] : [];
+        foreach ($targets as $ifname => $ip) {
+            $old = mwddns_wan_ip($history[$ifname] ?? null, $type);
+            if (isset($written[$ip]) || ($ip === null && isset($deleted[$old]))) {
+                $history[$ifname] = $ip;
+            }
+        }
+        $published[$type] = $history;
     }
-    return $ipsByType;
+    return $published;
 }
 
 /**
@@ -1169,8 +1248,8 @@ function mwddns_set_rule_metadata(array &$rules, int $id, array $result, ?int $t
  *   1. Determine the provider key (defaults to 'cloudflare' for legacy rules).
  *   2. Load the provider file.
  *   3. Determine configured record types (A, AAAA, or both).
- *   4. Collect current IPs by type from all monitored interfaces.
- *   5. Call mwddns_{provider}_update($ipsByType, $rule) and return its result.
+ *   4. Combine current and last successfully published WAN addresses.
+ *   5. Call the provider and save only confirmed changes.
  *
  * $ipsByType shape passed to providers:
  *   ['A' => ['1.2.3.4' => true, …], 'AAAA' => ['2001:db8::1' => true, …]]
@@ -1202,13 +1281,14 @@ function mwddns_update_rule(array $rule): array
             $previousDeadline = $GLOBALS['mwddns_request_deadline'] ?? null;
             $GLOBALS['mwddns_request_deadline'] = microtime(true) + (PHP_SAPI === 'cli' ? 90 : 20);
             try {
+                $metadata = [];
                 try {
-                    $result = mwddns_update_rule_unlocked($rule);
+                    $result = mwddns_update_rule_unlocked($rule, $metadata);
                 } catch (Throwable $e) {
                     mwddns_log('Update failed (' . get_class($e) . ').', LOG_ERR);
                     $result = ['ok' => false, 'message' => 'Update failed; see the MWDDNS system log.', 'actions' => []];
                 }
-                mwddns_set_metadata_for_rule($rule, [
+                mwddns_set_metadata_for_rule($rule, $metadata + [
                     'last_updated' => date('Y-m-d H:i:s'),
                     'last_status' => !empty($result['ok']) ? 'OK' : 'Error',
                 ]);
@@ -1229,7 +1309,7 @@ function mwddns_update_rule(array $rule): array
     }
 }
 
-function mwddns_update_rule_unlocked(array $rule): array
+function mwddns_update_rule_unlocked(array $rule, array &$metadata = []): array
 {
     $provider = $rule['provider'] ?? 'cloudflare';  // backward-compat default
     $host     = $rule['hostname'] ?? '';
@@ -1253,24 +1333,27 @@ function mwddns_update_rule_unlocked(array $rule): array
         $label = $ruleLabel !== '' ? $ruleLabel : 'unknown rule';
         return ['ok' => false, 'message' => "Rule has no record types configured ({$label}).", 'actions' => []];
     }
-
-    $uncertain = [];
-    $ipsByType = mwddns_collect_ips_for_rule($recordTypes, $rule, $uncertain);
-    $preserved = [];
-    foreach ($uncertain as $type => $reasons) {
-        $preserved[] = $type . ': ' . implode('; ', array_unique($reasons));
+    if (!mwddns_rule_interfaces($rule)) {
+        return ['ok' => false, 'message' => 'DNS records preserved. No interfaces configured.', 'actions' => []];
     }
+
+    $published = mwddns_get_metadata()[mwddns_rule_key($rule)]['published_ips'] ?? [];
+    $published = is_array($published) ? $published : [];
+    $plan = mwddns_plan_rule_update($recordTypes, $rule, $published);
+    $ipsByType = $plan['ipsByType'];
+    $warning = implode(' | ', $plan['warnings']);
     if (empty($ipsByType)) {
-        $message = 'DNS records preserved. ' . implode(' | ', $preserved);
+        $message = 'DNS records preserved. ' . $warning;
         mwddns_log($ruleLabel . ': ' . $message, LOG_WARNING);
         return ['ok' => false, 'message' => $message, 'actions' => []];
     }
 
     mwddns_log("Updating {$ruleLabel} ({$host}) via {$provider}");
-    $result = $fn($ipsByType, $rule);
-    if (!empty($preserved)) {
-        $result['ok'] = false;
-        $result['message'] = ($result['message'] ?? '') . ' Other records preserved: ' . implode(' | ', $preserved);
+    $result = $fn($ipsByType, $rule, $plan['removeOnly'], $plan['held']);
+    $metadata['published_ips'] = mwddns_published_after_update($published, $plan['next'], $result);
+    if ($warning !== '') {
+        mwddns_log($ruleLabel . ': ' . $warning, LOG_WARNING);
+        $result['message'] = ($result['message'] ?? '') . ' ' . $warning;
     }
     if (!empty($result['actions']) && is_array($result['actions'])) {
         mwddns_log_actions($result['actions'], $ruleLabel, $host);
