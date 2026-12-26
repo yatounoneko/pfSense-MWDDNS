@@ -896,7 +896,8 @@ function mwddns_published_after_update(array $published, array $next, array $res
         $history = is_array($published[$type] ?? null) ? $published[$type] : [];
         foreach ($targets as $ifname => $ip) {
             $old = mwddns_wan_ip($history[$ifname] ?? null, $type);
-            if (isset($written[$ip]) || ($ip === null && isset($deleted[$old]))) {
+            if (($ip !== null && isset($written[$ip])) ||
+                ($ip === null && $old !== null && isset($deleted[$old]))) {
                 $history[$ifname] = $ip;
             }
         }
