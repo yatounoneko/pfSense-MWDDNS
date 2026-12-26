@@ -191,14 +191,24 @@ Once packaged as a proper FreeBSD `.pkg`, the plugin will be installable from
 
 | WAN status | What happens to its address |
 |---|---|
-| Online | Publish the current address. |
-| Down or administratively disabled | Remove the address unless another WAN still uses it. |
-| Unknown | Keep the last successfully synced address for this WAN and record type. If it was already removed, leave it out. |
+| Online with an address | Publish the current address. |
+| Unknown gateway with an address | Keep this WAN's last successfully synced address. If it was already removed, leave it out. |
+| Configured family has no address | Keep the last synced address for 60 seconds from the first observation. Remove it if still missing at the next check at or after the deadline. |
+| Down, disabled or explicit `no carrier` | Remove the address on this check. |
+| Matching DHCPv4 lease has expired | Remove the IPv4 address on this check. IPv6 is evaluated separately. |
+
+Confirmed loss takes priority over the grace period and gateway uncertainty.
+MWDDNS checks the latest complete DHCPv4 lease for the same device and
+address. A failed renewal alone does not establish expiry. Missing or
+ambiguous lease data cannot trigger immediate removal. A shared address
+stays published while another WAN still needs it.
 
 For example, if WAN 1 has no monitoring report, WAN 2 changes IP and WAN 3
 stays online, only WAN 2's address changes. The update message identifies
-the uncertain WAN. If every WAN is uncertain for a record type, MWDDNS
-leaves that type untouched.
+the uncertain WAN. Even if WAN 1 loses its IP, WAN 2 can change again
+during those 60 seconds without restarting WAN 1's timer. An observed
+address recovery cancels that timer. If every WAN is uncertain for a
+record type, MWDDNS leaves that type untouched.
 
 MWDDNS stores the history in `/var/run/mwddns/metadata.json` for each rule
 definition. After a reboot, a rule edit or the first upgrade to this feature,
@@ -429,7 +439,7 @@ fields default to `cloudflare` and `A` respectively.
 
 ### Sync algorithm
 
-1. Evaluate [gateway status](#gateway-status-and-dns-updates) for each WAN and record type. Treat a missing interface, uncertain gateway mapping or unavailable monitored address as unknown.
+1. Evaluate [gateway status](#gateway-status-and-dns-updates), link state and address availability separately for each WAN and record type. Track missing addresses per rule, WAN and family in runtime metadata.
 2. Combine current and retained addresses. Two WANs can share one DNS address while keeping separate histories.
 3. Sync each record type through the provider. Limit deletions when ownership is uncertain.
 4. Save only provider-confirmed changes. A failed AAAA update does not discard a successful A update. For Cloudflare and AliDNS, individual writes can succeed even when another address of the same type fails.
@@ -499,9 +509,20 @@ records, subject to the same deletion limits as a nonempty set.
 ## Watcher health and service control
 
 The rules page, dashboard widget and Debug snapshot report watcher health
-separately from the last successful rule update. The watcher polls gateway state;
-the existing five-minute cron job remains the fallback. Viewing status never
+separately from the last successful rule update. Viewing status never
 starts a service or changes DNS.
+
+The watcher normally polls every five seconds for gateway changes, selected
+WAN address and link changes, and pending deadlines. When only a grace
+period or lease expires, it rechecks just the due rules. Each check reads
+the current state again, so a renewed lease can move the deadline.
+The five-minute cron job remains the fallback when the watcher is stopped.
+
+The grace period stores a deadline and releases the update lock between
+runs. Normal updates, including Force Update, can run during that minute.
+The updater calls DNS providers synchronously. A slow request can delay
+the next poll. If another operation holds the lock, the watcher retries
+the missed change after 30 seconds. New changes can trigger an earlier run.
 
 The rules page and dashboard stay quiet while the watcher is healthy or updating
 DNS normally. Attention states still show a banner, including stopped, recovering,

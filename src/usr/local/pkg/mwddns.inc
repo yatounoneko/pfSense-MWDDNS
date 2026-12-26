@@ -27,6 +27,7 @@ define('MWDDNS_CRON_CMD',     '/usr/local/bin/php /usr/local/bin/mwddns_cron.php
 define('MWDDNS_CRON_MINUTE',  '*/5');
 define('MWDDNS_DNS_CACHE_TTL', 60);
 define('MWDDNS_OBSERVATION_TTL', 360);
+define('MWDDNS_ADDRESS_GRACE', 60);
 define('MWDDNS_BATCH_LOOKUP_MS', 10000);
 define('MWDDNS_DNS_CACHE_DIR', '/var/run/mwddns');
 define('MWDDNS_METADATA_FILE', MWDDNS_DNS_CACHE_DIR . '/metadata.json');
@@ -311,6 +312,9 @@ function mwddns_rules_revision(array $rules): string
     return hash('sha256', json_encode(array_values(array_map('mwddns_rule_definition', $rules)), JSON_THROW_ON_ERROR));
 }
 
+/** Allow the watcher to retry a missed transition even before the first deadline is saved. */
+class MwddnsOperationBusy extends RuntimeException {}
+
 /** One nonblocking lock covers rule saves, deletes and complete DNS updates. */
 function mwddns_with_operation_lock(callable $operation)
 {
@@ -323,7 +327,7 @@ function mwddns_with_operation_lock(callable $operation)
     }
     try {
         if (!flock($lock, LOCK_EX | LOCK_NB)) {
-            throw new RuntimeException('Another MWDDNS operation is running. Please retry later.');
+            throw new MwddnsOperationBusy('Another MWDDNS operation is running. Please retry later.');
         }
         return $operation();
     } finally {
@@ -469,7 +473,8 @@ function mwddns_delete_rule(int $id, ?string $expectedRevision = null): void
 /**
  * Read the full metadata map from the state file.
  * Returns an array keyed by definition fingerprint, each entry having
- * 'last_updated', 'last_status' and optional 'published_ips' by type and WAN.
+ * 'last_updated', 'last_status', 'published_ips' and 'missing_since' by type
+ * and WAN, and the next optional watcher deadline ('recheck_at').
  * Returns [] when no file exists.
  */
 function mwddns_get_metadata(): array
@@ -781,40 +786,136 @@ function mwddns_select_gateway(string $ifname, string $family, array $gateways):
     return count($candidates) === 1 ? reset($candidates) : null;
 }
 
-/** Return [address or confirmed absence, reason if the observation is uncertain]. */
-function mwddns_wan_target(string $ifname, string $type, array $gateways, array $statuses, ?string $previous): array
+/** Same monotonic clock as the FreeBSD watcher. NTP changes must not shorten the grace period. */
+function mwddns_monotonic_seconds(): float
+{
+    return hrtime(true) / 1e9;
+}
+
+/** Only an explicit negative carrier report counts. Missing link data is inconclusive. */
+function mwddns_no_carrier(string $device): bool
+{
+    if (!function_exists('exec') || !is_executable('/sbin/ifconfig')) {
+        return false;
+    }
+    $lines = [];
+    exec('/sbin/ifconfig ' . escapeshellarg($device) . ' 2>/dev/null', $lines, $status);
+    return $status === 0 && (bool)preg_grep('/^\s*status:\s+no carrier\s*$/D', $lines);
+}
+
+/** FreeBSD dhclient appends UTC lease blocks. Never fall back to an older block during a rewrite. */
+function mwddns_parse_dhcp_lease(string $tail, string $device): ?array
+{
+    $tail = "\n" . trim($tail, " \t\r\n");
+    $start = strrpos($tail, "\nlease {");
+    if ($start === false) {
+        return null;
+    }
+    $block = substr($tail, $start);
+    if (!preg_match('/^\nlease \{[ \t]*\r?\n[^{}\x00]*\n\}$/D', $block)) {
+        return null;
+    }
+    $values = [];
+    foreach (explode("\n", $block) as $line) {
+        if (!preg_match('/^\s*(interface|fixed-address|expire)\b(.*)$/D', $line, $field)) {
+            continue;
+        }
+        if (isset($values[$field[1]]) || !preg_match('/^\s+([^;]+);\s*$/D', $field[2], $m)) {
+            return null;
+        }
+        $values[$field[1]] = $m[1];
+    }
+    $ip = mwddns_wan_ip($values['fixed-address'] ?? null, 'A');
+    if ($ip === null || ($values['interface'] ?? '') !== '"' . $device . '"' ||
+        !preg_match('/^[0-6] (\d{4}\/\d{1,2}\/\d{1,2} \d{2}:\d{2}:\d{2})$/D', $values['expire'] ?? '', $m)) {
+        return null;
+    }
+    $expiry = DateTimeImmutable::createFromFormat('!Y/n/j H:i:s', $m[1], new DateTimeZone('UTC'));
+    $errors = DateTimeImmutable::getLastErrors();
+    if (!$expiry || !empty($errors['warning_count']) || !empty($errors['error_count'])) {
+        return null;
+    }
+    return ['ip' => $ip, 'expires' => $expiry->getTimestamp()];
+}
+
+function mwddns_dhcp_lease(string $device): ?array
+{
+    $path = '/var/db/dhclient.leases.' . $device;
+    if (is_link($path) || !is_file($path)) {
+        return null;
+    }
+    clearstatcache(true, $path);
+    $size = @filesize($path);
+    if (!$size) {
+        return null;
+    }
+    $offset = max(0, $size - 65536);
+    $tail = @file_get_contents($path, false, null, $offset, 65537);
+    if (!is_string($tail) || strlen($tail) !== $size - $offset) {
+        return null;
+    }
+    return mwddns_parse_dhcp_lease($tail, $device);
+}
+
+/** Read physical status once for both families. DHCPv4 cannot invalidate IPv6. */
+function mwddns_wan_evidence(string $ifname, bool $ipv4): array
+{
+    global $config;
+    $iface = $config['interfaces'][$ifname] ?? [];
+    $device = $iface['if'] ?? '';
+    if (!isset($iface['enable']) || !is_string($device) ||
+        !preg_match('/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$/D', $device)) {
+        return [];
+    }
+    if (mwddns_no_carrier($device)) {
+        return ['down' => true];
+    }
+    if ($ipv4 && ($iface['ipaddr'] ?? '') === 'dhcp') {
+        return ['lease' => mwddns_dhcp_lease($device)];
+    }
+    return [];
+}
+
+/** Return [address, uncertainty reason, address missing on a configured family]. */
+function mwddns_wan_target(string $ifname, string $type, array $gateways, array $statuses,
+    ?string $previous, array $evidence = []): array
 {
     global $config;
     if (!isset($config['interfaces'][$ifname])) {
-        return [null, 'interface is missing'];
+        return [null, 'interface is missing', false];
     }
-    if (!isset($config['interfaces'][$ifname]['enable'])) {
-        return [null, null];
+    $iface = $config['interfaces'][$ifname];
+    if (!isset($iface['enable']) || !empty($evidence['down'])) {
+        return [null, null, false];
     }
     $ip = $type === 'A' ? mwddns_get_interface_ip($ifname) : mwddns_get_interface_ipv6($ifname);
+    $lease = $evidence['lease'] ?? null;
+    if ($type === 'A' && $lease !== null && $lease['ip'] === ($ip ?? $previous) && $lease['expires'] <= time()) {
+        return [null, null, false];
+    }
     $gw = mwddns_select_gateway($ifname, $type === 'A' ? 'inet' : 'inet6', $gateways);
-    if ($gw === null) {
-        // A configured DHCP WAN can lose both its address and gateway during startup.
-        $iface = $config['interfaces'][$ifname];
-        $configured = !empty($iface[$type === 'A' ? 'ipaddr' : 'ipaddrv6']) ||
-            !empty($iface[$type === 'A' ? 'gateway' : 'gatewayv6']);
-        $unused = !$configured && $ip === null && $previous === null;
-        return [null, $unused ? null : 'gateway mapping is unknown'];
-    }
-    if (isset($gw['disabled']) || isset($gw['force_down'])) {
-        return [null, null];
-    }
+    $state = $gw === null ? 'unknown' : ($statuses[$gw['name']] ?? 'unknown');
     if (isset($gw['monitor_disable'])) {
-        return [$ip, null];
+        $state = 'online';
     }
-    $state = $statuses[$gw['name']] ?? 'unknown';
-    if ($state === 'down') {
-        return [null, null];
+    if (isset($gw['disabled']) || isset($gw['force_down']) || $state === 'down') {
+        return [null, null, false];
+    }
+    if ($ip === null) {
+        // DHCP can temporarily lose both the address and the dynamic gateway.
+        if ($gw === null && $previous === null && empty($iface[$type === 'A' ? 'ipaddr' : 'ipaddrv6']) &&
+            empty($iface[$type === 'A' ? 'gateway' : 'gatewayv6'])) {
+            return [null, null, false]; // Unused family.
+        }
+        return [null, 'monitored interface address is unavailable', true];
+    }
+    if ($gw === null) {
+        return [null, 'gateway mapping is unknown', false];
     }
     if ($state !== 'online') {
-        return [null, 'gateway monitoring is unknown'];
+        return [null, 'gateway monitoring is unknown', false];
     }
-    return [$ip, $ip === null ? 'monitored interface address is unavailable' : null];
+    return [$ip, null, false];
 }
 
 /**
@@ -822,26 +923,54 @@ function mwddns_wan_target(string $ifname, string $type, array $gateways, array 
  * provider already removed that WAN. A missing key means we cannot identify
  * its old address, so only known peers' previous addresses may be removed.
  */
-function mwddns_plan_rule_update(array $recordTypes, array $rule, array $published): array
+function mwddns_plan_rule_update(array $recordTypes, array $rule, array $published, array $priorMissing = []): array
 {
     $interfaces = mwddns_rule_interfaces($rule);
     $gateways = mwddns_gateway_definitions();
     $statuses = mwddns_get_gateway_statuses(mwddns_get_gateway_thresholds());
     $ipsByType = $next = $removeOnly = $held = $warnings = [];
+    $evidence = $missingSince = $deadlines = [];
+    foreach ($interfaces as $ifname) {
+        $evidence[$ifname] = mwddns_wan_evidence($ifname, in_array('A', $recordTypes, true));
+        $expires = $evidence[$ifname]['lease']['expires'] ?? null;
+        $wallTime = time();
+        if ($expires !== null && $expires > $wallTime) {
+            // Re-read the latest lease at expiry. It may have been renewed meanwhile.
+            $deadlines[] = mwddns_monotonic_seconds() + ($expires - $wallTime);
+        }
+    }
     foreach ($recordTypes as $type) {
         $history = is_array($published[$type] ?? null) ? $published[$type] : [];
         $targets = $oldPeers = [];
         $hasPeer = $missingHistory = false;
         foreach ($interfaces as $ifname) {
             $old = mwddns_wan_ip($history[$ifname] ?? null, $type);
-            [$ip, $reason] = mwddns_wan_target($ifname, $type, $gateways, $statuses, $old);
+            [$ip, $reason, $missing] = mwddns_wan_target($ifname, $type, $gateways, $statuses, $old, $evidence[$ifname]);
+            $alreadyAbsent = array_key_exists($ifname, $history) && $history[$ifname] === null;
+            if ($missing && $alreadyAbsent) {
+                $reason = null; // No record to protect or timer to restart.
+            } elseif ($missing) {
+                $now = mwddns_monotonic_seconds();
+                $since = $priorMissing[$type][$ifname] ?? null;
+                if ((!is_float($since) && !is_int($since)) || !is_finite($since) || $since < 0 || $since > $now) {
+                    $since = $now;
+                }
+                $missingSince[$type][$ifname] = $since;
+                $deadline = $since + MWDDNS_ADDRESS_GRACE;
+                if ($now >= $deadline) {
+                    $reason = null; // Still missing on a fresh observation. Confirm absence.
+                } else {
+                    $deadlines[] = $deadline;
+                    $reason .= ' (' . MWDDNS_ADDRESS_GRACE . '-second grace period)';
+                }
+            }
             if ($reason === null) {
                 $hasPeer = true;
                 $targets[$ifname] = $ip;
                 if ($old !== null) {
                     $oldPeers[$old] = true;
                 }
-            } elseif ($old !== null || (array_key_exists($ifname, $history) && $history[$ifname] === null)) {
+            } elseif ($old !== null || $alreadyAbsent) {
                 $warnings[] = "{$type}: {$ifname}: {$reason} (keeping last synced state)";
                 $targets[$ifname] = $old;
                 if ($old !== null) {
@@ -861,7 +990,8 @@ function mwddns_plan_rule_update(array $recordTypes, array $rule, array $publish
             $removeOnly[$type] = array_diff_key($oldPeers, $ipsByType[$type]);
         }
     }
-    return compact('ipsByType', 'next', 'removeOnly', 'held', 'warnings');
+    $recheckAt = $deadlines ? min($deadlines) : null;
+    return compact('ipsByType', 'next', 'removeOnly', 'held', 'warnings', 'missingSince', 'recheckAt');
 }
 
 /** Advance only provider-confirmed state, including individual writes in a failed batch. */
@@ -1306,7 +1436,8 @@ function mwddns_update_rule(array $rule): array
         });
     } catch (Throwable $e) {
         mwddns_log('MWDDNS operation refused: ' . get_class($e), LOG_WARNING);
-        return ['ok' => false, 'message' => 'Update not started: configuration unavailable or another operation is running. Reload and retry.', 'actions' => []];
+        return ['ok' => false, 'busy' => $e instanceof MwddnsOperationBusy,
+            'message' => 'Update not started: configuration unavailable or another operation is running. Reload and retry.', 'actions' => []];
     }
 }
 
@@ -1338,9 +1469,14 @@ function mwddns_update_rule_unlocked(array $rule, array &$metadata = []): array
         return ['ok' => false, 'message' => 'DNS records preserved. No interfaces configured.', 'actions' => []];
     }
 
-    $published = mwddns_get_metadata()[mwddns_rule_key($rule)]['published_ips'] ?? [];
-    $published = is_array($published) ? $published : [];
-    $plan = mwddns_plan_rule_update($recordTypes, $rule, $published);
+    $prior = mwddns_get_metadata()[mwddns_rule_key($rule)] ?? [];
+    $published = is_array($prior['published_ips'] ?? null) ? $prior['published_ips'] : [];
+    $missing = is_array($prior['missing_since'] ?? null) ? $prior['missing_since'] : [];
+    $plan = mwddns_plan_rule_update($recordTypes, $rule, $published, $missing);
+    // Observations advance even if every family is held or the provider fails.
+    // A recovered WAN drops out of missing_since, resetting its next grace period.
+    $metadata['missing_since'] = $plan['missingSince'];
+    $metadata['recheck_at'] = $plan['recheckAt'];
     $ipsByType = $plan['ipsByType'];
     $warning = implode(' | ', $plan['warnings']);
     if (empty($ipsByType)) {
@@ -1352,6 +1488,18 @@ function mwddns_update_rule_unlocked(array $rule, array &$metadata = []): array
     mwddns_log("Updating {$ruleLabel} ({$host}) via {$provider}");
     $result = $fn($ipsByType, $rule, $plan['removeOnly'], $plan['held']);
     $metadata['published_ips'] = mwddns_published_after_update($published, $plan['next'], $result);
+    // Keep elapsed timers on failed removals. A retry must not start another minute.
+    foreach ($metadata['missing_since'] as $type => $timers) {
+        $confirmed = $metadata['published_ips'][$type] ?? [];
+        if (!is_array($confirmed)) {
+            continue;
+        }
+        foreach (array_keys($timers) as $ifname) {
+            if (array_key_exists($ifname, $confirmed) && $confirmed[$ifname] === null) {
+                unset($metadata['missing_since'][$type][$ifname]);
+            }
+        }
+    }
     if ($warning !== '') {
         mwddns_log($ruleLabel . ': ' . $warning, LOG_WARNING);
         $result['message'] = ($result['message'] ?? '') . ' ' . $warning;
@@ -1373,11 +1521,12 @@ function mwddns_update_rule_unlocked(array $rule, array &$metadata = []): array
  * /var/run/mwddns/metadata.json so that the Auto Configuration Backup plugin
  * is not triggered on every cron tick.
  */
-function mwddns_update_all(?string $onlyInterface = null): array
+function mwddns_update_all(?string $onlyInterface = null, bool $recheckOnly = false): array
 {
     $rules               = mwddns_get_rules();
     $results             = [];
     $normalizedInterface = mwddns_normalize_ifname($onlyInterface);
+    $metadata = $recheckOnly ? mwddns_get_metadata() : [];
 
     // The watcher gives the entire updater 120 s. Share one allowance for
     // optional pre-write reads across rules, outside the per-rule deadline.
@@ -1385,6 +1534,14 @@ function mwddns_update_all(?string $onlyInterface = null): array
     $GLOBALS['mwddns_batch_lookup_ms'] = MWDDNS_BATCH_LOOKUP_MS;
     try {
         foreach ($rules as $id => $rule) {
+            // A deadline alone must not cause unrelated rules to call their providers.
+            if ($recheckOnly) {
+                $due = $metadata[mwddns_rule_key($rule)]['recheck_at'] ?? null;
+                if ((!is_float($due) && !is_int($due)) || !is_finite($due) || $due <= 0 ||
+                    $due > mwddns_monotonic_seconds()) {
+                    continue;
+                }
+            }
             if ($normalizedInterface !== null) {
                 $ruleInterfaces = mwddns_rule_interfaces($rule);
                 if (!in_array($normalizedInterface, $ruleInterfaces, true)) {
