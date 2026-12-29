@@ -142,10 +142,12 @@ function mwddns_powerdns_validate(array $post, array &$errors): bool
  *
  * $ipsByType  – ['A' => ['1.2.3.4'=>true, …], 'AAAA' => ['::1'=>true, …]]
  * $rule       – saved rule array from config.xml
+ * $removeOnly – for families with incomplete WAN history, only these old
+ *               addresses may be dropped during RRset replacement.
  *
- * Returns: ['ok' => bool, 'message' => string, 'actions' => [...]]
+ * Returns: ['ok' => bool, 'message' => string, 'actions' => [...], 'synced_types' => [...]]
  */
-function mwddns_powerdns_update(array $ipsByType, array $rule): array
+function mwddns_powerdns_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = []): array
 {
     $rule = mwddns_pdns_normalize_transport($rule);
     $baseUrl  = rtrim(trim($rule['pdns_url']      ?? ''), '/');
@@ -176,7 +178,7 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
 
     $rrsets   = [];
     $actions  = [];
-    $anyError = false;
+    $errors   = [];
 
     $url = $baseUrl . '/api/v1/servers/' . rawurlencode($serverId) . '/zones/' . rawurlencode($zoneId);
 
@@ -194,18 +196,28 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
         $rrsetsNow = ($rule['pdns_full_zone_read'] ?? '0') === '1'
             ? $zoneRrsets
             : mwddns_pdns_read_rrsets($url, $apiKey, $fqdn, $type);
-        if ($rrsetsNow !== null && mwddns_pdns_rrset_matches($rrsetsNow, $fqdn, $type, array_keys($currentIPs), $ttl)) {
-            foreach (array_keys($currentIPs) as $ip) {
-                $actions[] = ['action' => 'unchanged', 'ip' => $ip, 'type' => $type, 'ok' => true, 'error' => ''];
+        if (isset($removeOnly[$type])) {
+            $merged = mwddns_pdns_merge_rrset($rrsetsNow, $fqdn, $type, $currentIPs, $removeOnly[$type], $ttl);
+            if ($merged === null) {
+                $errors[$type] = "Cannot safely read the existing PowerDNS {$type} records. Records preserved.";
+                $actions[] = ['action' => 'preserved', 'ip' => '', 'type' => $type, 'ok' => false, 'error' => $errors[$type]];
+                continue;
             }
+            [$disabledByIP, $same] = $merged;
+        } else {
+            $same = $rrsetsNow !== null && mwddns_pdns_rrset_matches($rrsetsNow, $fqdn, $type, array_keys($currentIPs), $ttl);
+            $disabledByIP = array_fill_keys(array_keys($currentIPs), false);
+        }
+        foreach (array_keys($currentIPs) as $ip) {
+            $actions[] = ['action' => $same ? 'unchanged' : 'upserted', 'ip' => $ip, 'type' => $type, 'ok' => true, 'error' => ''];
+        }
+        if ($same) {
             continue;
         }
 
-        // Build the records array: all current IPs become the new RRset content
         $records = [];
-        foreach (array_keys($currentIPs) as $ip) {
-            $records[] = ['content' => $ip, 'disabled' => false];
-            $actions[] = ['action' => 'upserted', 'ip' => $ip, 'type' => $type, 'ok' => true, 'error' => ''];
+        foreach ($disabledByIP as $ip => $disabled) {
+            $records[] = ['content' => $ip, 'disabled' => $disabled];
         }
 
         $rrsets[] = [
@@ -220,29 +232,29 @@ function mwddns_powerdns_update(array $ipsByType, array $rule): array
     if (empty($ipsByType)) {
         return ['ok' => false, 'message' => 'No RRsets to update.', 'actions' => []];
     }
-    if (empty($rrsets)) {
-        return ['ok' => true, 'message' => 'Records already up to date.', 'actions' => $actions];
-    }
-
-    $res = mwddns_pdns_request('PATCH', $url, $apiKey, ['rrsets' => $rrsets]);
-
-    if (!$res['ok']) {
-        // Mark all pre-logged actions as failed
-        foreach ($actions as &$a) {
-            if ($a['action'] === 'unchanged') {
-                continue;
+    if ($rrsets) {
+        $res = mwddns_pdns_request('PATCH', $url, $apiKey, ['rrsets' => $rrsets]);
+        if (!$res['ok']) {
+            // An empty replacement also failed, even though it has no IP actions.
+            foreach ($rrsets as $rrset) {
+                $errors[$rrset['type']] = 'PowerDNS API call failed: ' . $res['error'];
             }
-            $a['ok']    = false;
-            $a['error'] = $res['error'];
+            foreach ($actions as &$a) {
+                if ($a['action'] === 'upserted') {
+                    $a['ok'] = false;
+                    $a['error'] = $res['error'];
+                }
+            }
+            unset($a);
         }
-        unset($a);
-        $anyError = true;
     }
 
     return [
-        'ok'      => !$anyError,
-        'message' => $anyError ? 'PowerDNS API call failed: ' . $res['error'] : 'Records updated successfully.',
+        'ok' => !$errors,
+        'message' => $errors ? implode(' ', array_unique($errors))
+            : ($rrsets ? 'Records updated successfully.' : 'Records already up to date.'),
         'actions' => $actions,
+        'synced_types' => array_keys(array_diff_key($ipsByType, $errors)),
     ];
 }
 
@@ -258,7 +270,7 @@ const MWDDNS_PDNS_MAX_LOOKUP_BYTES = 4 * 1024 * 1024;
 
 /**
  * Read RRsets of the zone: one name and type, or the whole zone without them.
- * Returns null when they cannot be read, so the caller writes.
+ * Returns null when they cannot be read. Only a fully known set can then be written.
  * Reads only use the time beyond MWDDNS_PDNS_WRITE_RESERVE_MS; when less is
  * left, nothing is read.
  *
@@ -293,6 +305,53 @@ function mwddns_pdns_read_rrsets(string $zoneUrl, string $apiKey, ?string $fqdn 
         return null;
     }
     return $res['data']['rrsets'];
+}
+
+/**
+ * Without every WAN's history, REPLACE needs a reliable snapshot. Keep the
+ * disabled flag on unrelated addresses. Return [IP => disabled, unchanged]
+ * or null when the existing set cannot be safely reconstructed.
+ */
+function mwddns_pdns_merge_rrset(?array $rrsets, string $fqdn, string $type, array $wanted, array $removeOnly, int $ttl): ?array
+{
+    if ($rrsets === null || !array_is_list($rrsets)) {
+        return null;
+    }
+    $existing = [];
+    $oldTTL = null;
+    foreach ($rrsets as $rrset) {
+        if (!is_string($rrset['name'] ?? null) || !str_ends_with($rrset['name'], '.') ||
+            !is_string($rrset['type'] ?? null) || $rrset['type'] === '') {
+            return null;
+        }
+        if (strcasecmp($rrset['name'], $fqdn) !== 0 || strcasecmp($rrset['type'], $type) !== 0) {
+            continue;
+        }
+        if ($oldTTL !== null || !is_int($rrset['ttl'] ?? null) || $rrset['ttl'] < 0 ||
+            !is_array($rrset['records'] ?? null) || !array_is_list($rrset['records'])) {
+            return null;
+        }
+        $oldTTL = $rrset['ttl'];
+        foreach ($rrset['records'] as $record) {
+            $ip = $record['content'] ?? null;
+            if (!is_string($ip) || !mwddns_is_ip_of_type($ip, $type) || !is_bool($record['disabled'] ?? null)) {
+                return null;
+            }
+            $key = inet_ntop(inet_pton($ip));
+            if (isset($existing[$key])) {
+                return null;
+            }
+            $existing[$key] = $record['disabled'];
+        }
+    }
+    $desired = $existing;
+    foreach (array_keys($removeOnly) as $ip) {
+        unset($desired[inet_ntop(inet_pton($ip))]);
+    }
+    foreach (array_keys($wanted) as $ip) {
+        $desired[inet_ntop(inet_pton($ip))] = false;
+    }
+    return [$desired, $desired == $existing && ($oldTTL === null || $oldTTL === $ttl)];
 }
 
 /**

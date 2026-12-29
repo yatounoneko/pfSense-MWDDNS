@@ -133,7 +133,7 @@ function mwddns_aliesa_validate(array $post, array &$errors): bool
     return empty($errors);
 }
 
-function mwddns_aliesa_update(array $ipsByType, array $rule): array
+function mwddns_aliesa_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = []): array
 {
     $ttl   = max(1, (int)($rule['ttl'] ?? 300));
     $types = array_keys($ipsByType);
@@ -200,6 +200,17 @@ function mwddns_aliesa_update(array $ipsByType, array $rule): array
                 $desired[$type][$ip] = true;
             }
         }
+        // Without a WAN's history, only remove known stale peer addresses.
+        if (isset($removeOnly[$type])) {
+            $removable = [];
+            foreach (array_keys($removeOnly[$type]) as $ip) {
+                $ip = mwddns_aliesa_normalize_ip((string)$ip);
+                if ($ip !== null) {
+                    $removable[$ip] = true;
+                }
+            }
+            $desired[$type] += array_diff_key($existing[$type], $removable);
+        }
     }
 
     $actions = [];
@@ -257,7 +268,8 @@ function mwddns_aliesa_update(array $ipsByType, array $rule): array
         // Deleting the record would also remove any IPv6 addresses in it, so
         // only do so when IPv4 is known to be gone and no uncertain IPv6 is held.
         if (!array_key_exists('A', $ipsByType) ||
-            (!array_key_exists('AAAA', $ipsByType) && !empty($existing['AAAA']))) {
+            ((!array_key_exists('AAAA', $ipsByType) || isset($removeOnly['AAAA']) || !empty($held['AAAA'])) &&
+                array_intersect_key($existing['AAAA'], $desired['AAAA']))) {
             return $fail($noV4 . ' Records left unchanged.', 'preserved');
         }
         // IPv4 is known to be gone. Remove the stale addresses as other
@@ -283,7 +295,9 @@ function mwddns_aliesa_update(array $ipsByType, array $rule): array
         foreach (array_keys($desired['AAAA']) as $ip) {
             $actions[] = ['action' => 'error', 'ip' => $ip, 'type' => 'AAAA', 'ok' => false, 'error' => $noV4];
         }
-        return ['ok' => false, 'message' => $noV4, 'actions' => $actions];
+        // The combined record is gone, including any previously published IPv6 address.
+        return ['ok' => false, 'message' => $noV4, 'actions' => $actions,
+            'synced_types' => $allOK ? ['A'] : [], 'cleared_types' => $allOK ? ['AAAA'] : []];
     }
 
     $value = implode(',', array_merge(array_keys($desired['A']), array_keys($desired['AAAA'])));

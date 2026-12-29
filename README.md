@@ -8,7 +8,7 @@ same hostname at once. MWDDNS solves that: each rule watches as many WAN
 interfaces as you like and maintains one record per interface address. It runs
 independently of the built-in DDNS service.
 
-Current version: **1.1.8** &nbsp;•&nbsp; License: **Apache-2.0** &nbsp;•&nbsp;
+Current version: **1.1.9** &nbsp;•&nbsp; License: **Apache-2.0** &nbsp;•&nbsp;
 [Changelog](CHANGELOG.md)
 
 **Dashboard widget**
@@ -43,7 +43,7 @@ Current version: **1.1.8** &nbsp;•&nbsp; License: **Apache-2.0** &nbsp;•&nbs
 ## Features
 
 - **Multi-WAN by design.** Each rule watches multiple WAN interfaces at once and maintains one A/AAAA record per interface address.
-- **Dual stack.** Choose A, AAAA or both per rule. Interfaces without the requested address type are silently skipped.
+- **Dual stack.** Choose A, AAAA or both per rule. MWDDNS evaluates each WAN separately for IPv4 and IPv6.
 - **Pluggable providers.** Cloudflare, Alibaba Cloud DNS (International and China), Alibaba Cloud ESA, PowerDNS.
 - **Per-rule configuration.** Name, hostname, TTL, interfaces and record types, plus provider-specific fields.
 - **Portal / status page** at *Services > Multi-WAN DDNS*, showing name, provider, hostname and per-interface IPv4/IPv6 with colour indicators.
@@ -187,6 +187,36 @@ Once packaged as a proper FreeBSD `.pkg`, the plugin will be installable from
 4. Click **Save**. The cron job syncs records within 5 minutes.
 5. To sync immediately, re-open the rule and click **Force Update**.
 
+### Gateway status and DNS updates
+
+| WAN status | What happens to its address |
+|---|---|
+| Online with an address | Publish the current address. |
+| Unknown gateway with an address | Keep this WAN's last successfully synced address. If it was already removed, leave it out. |
+| Configured family has no address | Keep the last synced address for 60 seconds from the first observation. Remove it if still missing at the next check at or after the deadline. |
+| Down, disabled or explicit `no carrier` | Remove the address on this check. |
+| Matching DHCPv4 lease has expired | Remove the IPv4 address on this check. IPv6 is evaluated separately. |
+
+Confirmed loss takes priority over the grace period and gateway uncertainty.
+MWDDNS checks the latest complete DHCPv4 lease for the same device and
+address. A failed renewal alone does not establish expiry. Missing or
+ambiguous lease data cannot trigger immediate removal. A shared address
+stays published while another WAN still needs it.
+
+For example, if WAN 1 has no monitoring report, WAN 2 changes IP and WAN 3
+stays online, only WAN 2's address changes. The update message identifies
+the uncertain WAN. Even if WAN 1 loses its IP, WAN 2 can change again
+during those 60 seconds without restarting WAN 1's timer. An observed
+address recovery cancels that timer. If every WAN is uncertain for a
+record type, MWDDNS leaves that type untouched.
+
+MWDDNS stores the history in `/var/run/mwddns/metadata.json` for each rule
+definition. After a reboot, a rule edit or the first upgrade to this feature,
+an unknown WAN may have no history. MWDDNS can still publish known addresses,
+but it only removes old addresses it can attribute to a known WAN. Other
+records may remain until monitoring recovers. DNS record order cannot tell
+MWDDNS which WAN owns an address.
+
 ### Cloudflare
 
 | Field | Description |
@@ -244,7 +274,11 @@ On PowerDNS 4.9 and earlier, queries by hostname and record type can omit disabl
 
 If filtered reads omit disabled records you want to remove, enable **Read the whole zone**. MWDDNS reads the zone once per rule to check both A and AAAA records. This can transfer much more data for large zones.
 
-Cron and gateway-triggered updates share **10 seconds of PowerDNS read time per run** across all rules. Each GET response is limited to **4 MiB**, including filtered reads. If a read fails, exceeds either limit or has less than a second available, MWDDNS sends the usual PATCH for the unchecked sets. This can raise the SOA serial even when the addresses are unchanged.
+Cron and gateway-triggered updates share **10 seconds of PowerDNS read time per run** across all rules. Each GET response is limited to **4 MiB**, including filtered reads. If a read fails, exceeds either limit or has less than a second available, MWDDNS sends the usual PATCH for sets with a complete list of desired addresses. This can raise the SOA serial even when the addresses are unchanged.
+
+When an unknown WAN has no history, MWDDNS needs a successful read to retain
+unassigned addresses during replacement. If that read fails, it skips the
+affected record type and reports an error.
 
 ---
 
@@ -405,18 +439,10 @@ fields default to `cloudflare` and `A` respectively.
 
 ### Sync algorithm
 
-For each update cycle the dispatcher collects IPs grouped by record type
-(`['A' => ['1.2.3.4' => true, …], 'AAAA' => ['2001:db8::1' => true, …]]`), then
-for **each configured record type**:
-
-1. Collect current addresses from all selected interfaces for that type.
-2. Fetch existing records of that type from the DNS provider.
-3. **Update** records whose address matches a current WAN address, keeping TTL and settings in sync.
-4. **Create** records for addresses that have none.
-5. **Delete** records whose address no longer appears on any monitored interface.
-
-DNS therefore reflects exactly the current set of WAN addresses for each type,
-with A and AAAA handled independently.
+1. Evaluate [gateway status](#gateway-status-and-dns-updates), link state and address availability separately for each WAN and record type. Track missing addresses per rule, WAN and family in runtime metadata.
+2. Combine current and retained addresses. Two WANs can share one DNS address while keeping separate histories.
+3. Sync each record type through the provider. Limit deletions when ownership is uncertain.
+4. Save only provider-confirmed changes. A failed AAAA update does not discard a successful A update. For Cloudflare and AliDNS, individual writes can succeed even when another address of the same type fails.
 
 ### Source tree
 
@@ -461,24 +487,42 @@ install.sh                            # Manual install / uninstall helper
 2. Implement the three contract functions:
    - `mwddns_{key}_fields(): array` — field definitions for the edit UI.
    - `mwddns_{key}_validate(array $post, array &$errors): bool` — validate provider-specific POST fields.
-   - `mwddns_{key}_update(array $ipsByType, array $rule): array` — perform the sync and return `['ok', 'message', 'actions']`.
+   - `mwddns_{key}_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = []): array` — sync records and return `ok`, `message` and `actions`. On partial success, return `synced_types` listing only fully synced types.
 3. Register the provider in `mwddns_get_providers()` inside `mwddns.inc`.
 4. Add the new file to `install.sh`, `mwddns.xml`, and the reviewed-source allowlist in `.gitignore`.
 
 `$ipsByType` has the shape `['A' => ['1.2.3.4' => true, …], 'AAAA' => ['::1' => true, …]]`.
-Known-empty types are included as empty arrays so stale RRsets can be deleted.
-Types with uncertain monitoring are omitted entirely and **must remain
-untouched**. The provider must loop over `$ipsByType` and handle each type
-independently.
+Leave omitted types untouched. An empty address set requests removal of stale
+records, subject to the same deletion limits as a nonempty set.
+
+- `$held` lists retained addresses already included in `$ipsByType`.
+- Report confirmed individual writes in `actions` with their type, address,
+  operation and success flag. Use `cleared_types` for a family that the
+  provider removed when it could not publish the requested addresses.
+- If `isset($removeOnly[$type])`, delete **only** addresses in that set.
+  An empty set forbids all deletions for the type. Providers replacing an
+  entire record set must merge existing addresses first or skip that type
+  if the read fails.
 
 ---
 
 ## Watcher health and service control
 
 The rules page, dashboard widget and Debug snapshot report watcher health
-separately from the last successful rule update. The watcher polls gateway state;
-the existing five-minute cron job remains the fallback. Viewing status never
+separately from the last successful rule update. Viewing status never
 starts a service or changes DNS.
+
+The watcher normally polls every five seconds for gateway changes, selected
+WAN address and link changes, and pending deadlines. When only a grace
+period or lease expires, it rechecks just the due rules. Each check reads
+the current state again, so a renewed lease can move the deadline.
+The five-minute cron job remains the fallback when the watcher is stopped.
+
+The grace period stores a deadline and releases the update lock between
+runs. Normal updates, including Force Update, can run during that minute.
+The updater calls DNS providers synchronously. A slow request can delay
+the next poll. If another operation holds the lock, the watcher retries
+the missed change after 30 seconds. New changes can trigger an earlier run.
 
 The rules page and dashboard stay quiet while the watcher is healthy or updating
 DNS normally. Attention states still show a banner, including stopped, recovering,

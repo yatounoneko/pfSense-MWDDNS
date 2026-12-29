@@ -41,9 +41,9 @@ function mwddns_alidns_intl_validate(array $post, array &$errors): bool
     return mwddns_alidns_validate_impl($post, $errors);
 }
 
-function mwddns_alidns_intl_update(array $ipsByType, array $rule): array
+function mwddns_alidns_intl_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = []): array
 {
-    return mwddns_alidns_update_impl($ipsByType, $rule, 'alidns_intl');
+    return mwddns_alidns_update_impl($ipsByType, $rule, 'alidns_intl', $removeOnly, $held);
 }
 
 /* =========================================================
@@ -60,9 +60,9 @@ function mwddns_alidns_cn_validate(array $post, array &$errors): bool
     return mwddns_alidns_validate_impl($post, $errors);
 }
 
-function mwddns_alidns_cn_update(array $ipsByType, array $rule): array
+function mwddns_alidns_cn_update(array $ipsByType, array $rule, array $removeOnly = [], array $held = []): array
 {
-    return mwddns_alidns_update_impl($ipsByType, $rule, 'alidns_cn');
+    return mwddns_alidns_update_impl($ipsByType, $rule, 'alidns_cn', $removeOnly, $held);
 }
 
 /* =========================================================
@@ -126,7 +126,8 @@ function mwddns_alidns_validate_impl(array $post, array &$errors): bool
  * Shared update implementation
  * ========================================================= */
 
-function mwddns_alidns_update_impl(array $ipsByType, array $rule, string $providerKey): array
+function mwddns_alidns_update_impl(array $ipsByType, array $rule, string $providerKey,
+    array $removeOnly = [], array $held = []): array
 {
     $akId    = trim($rule['access_key_id']     ?? '');
     $akSec   = trim($rule['access_key_secret'] ?? '');
@@ -148,27 +149,32 @@ function mwddns_alidns_update_impl(array $ipsByType, array $rule, string $provid
     $endpoint  = $endpoints[$providerKey];
 
     $actions  = [];
-    $anyError = false;
+    $failed = [];
 
     foreach ($ipsByType as $type => $currentIPs) {
         $records = mwddns_alidns_list_records($akId, $akSec, $endpoint, $domain, $rr, $type);
         if ($records === null) {
             $actions[] = ['action' => 'error', 'ip' => '', 'type' => $type, 'ok' => false,
                           'error' => "Failed to fetch {$type} records from Alibaba Cloud DNS."];
-            $anyError = true;
+            $failed[$type] = true;
             continue;
         }
 
-        // Map: ip => recordId
+        // Use the same canonical IPv6 spelling as the WAN history.
         $aliMap = [];
         foreach ($records as $rec) {
-            $aliMap[$rec['Value']] = $rec['RecordId'];
+            $packed = @inet_pton($rec['Value']);
+            $aliMap[$packed === false ? $rec['Value'] : inet_ntop($packed)] = $rec['RecordId'];
         }
 
         $upsertsOK = true;
         $res = ['ok' => true, 'error' => ''];
         foreach (array_keys($currentIPs) as $ip) {
             if (isset($aliMap[$ip])) {
+                if (isset($held[$type][$ip])) {
+                    unset($aliMap[$ip]);
+                    continue;
+                }
                 $res = mwddns_alidns_update_record($akId, $akSec, $endpoint, $aliMap[$ip], $rr, $type, $ip, $ttl);
                 $actions[] = ['action' => 'updated', 'ip' => $ip, 'type' => $type, 'ok' => $res['ok'], 'error' => $res['error']];
                 unset($aliMap[$ip]);
@@ -177,7 +183,7 @@ function mwddns_alidns_update_impl(array $ipsByType, array $rule, string $provid
                 $actions[] = ['action' => 'created', 'ip' => $ip, 'type' => $type, 'ok' => $res['ok'], 'error' => $res['error']];
             }
             if (!$res['ok']) {
-                $anyError = true;
+                $failed[$type] = true;
                 $upsertsOK = false;
             }
         }
@@ -189,18 +195,22 @@ function mwddns_alidns_update_impl(array $ipsByType, array $rule, string $provid
         }
 
         foreach ($aliMap as $oldIP => $recordId) {
+            if (isset($removeOnly[$type]) && !isset($removeOnly[$type][$oldIP])) {
+                continue;
+            }
             $res = mwddns_alidns_delete_record($akId, $akSec, $endpoint, $recordId);
             $actions[] = ['action' => 'deleted', 'ip' => $oldIP, 'type' => $type, 'ok' => $res['ok'], 'error' => $res['error']];
             if (!$res['ok']) {
-                $anyError = true;
+                $failed[$type] = true;
             }
         }
     }
 
     return [
-        'ok'      => !$anyError,
-        'message' => $anyError ? 'One or more Alibaba Cloud DNS API calls failed.' : 'Records updated successfully.',
+        'ok'      => !$failed,
+        'message' => $failed ? 'One or more Alibaba Cloud DNS API calls failed.' : 'Records updated successfully.',
         'actions' => $actions,
+        'synced_types' => array_keys(array_diff_key($ipsByType, $failed)),
     ];
 }
 

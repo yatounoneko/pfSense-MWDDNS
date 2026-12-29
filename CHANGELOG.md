@@ -3,6 +3,13 @@
 Release notes and maintenance history for pfSense-MWDDNS.
 See [README.md](README.md) for installation, usage and current operational guidance.
 
+## 1.1.9 release
+
+- Keep the last successfully synced address when gateway monitoring is unknown and the WAN still has an address. Other WANs in the same rule can keep updating.
+- Give a missing address 60 seconds to recover, separately for each rule, WAN and record type. Confirmed loss of carrier, an expired matching DHCPv4 lease or a down or disabled WAN bypasses the grace period.
+- Watch selected WAN address and link changes. Recheck due rules without holding the update lock during the grace period, and retry changes missed while the lock was busy.
+- Protect unassigned DNS addresses when WAN history is unavailable. Resume normal cleanup once the WAN status is known.
+
 ## 1.1.8 release
 
 - Skip PowerDNS writes when the requested A or AAAA records and TTL already match. This reduces unnecessary SOA serial changes. Thanks to @psych0d0g for the provider update in #12.

@@ -5,10 +5,10 @@
  *
  * Placed at: /usr/local/bin/mwddns_cron.php
  * Runs every 5 minutes (installed by mwddns_install_cron()).
- * Accepts an optional interface key argument to limit updates.
+ * Accepts an optional interface key or --recheck for due watcher deadlines.
  *
  * Loads pfSense bootstrap, then calls mwddns_update_all() to
- * synchronise all configured rules with Cloudflare.
+ * synchronise selected rules with their DNS providers.
  */
 
 // pfSense PHP bootstrap
@@ -26,15 +26,21 @@ try {
     exit(1);
 }
 $targetIf = $argv[1] ?? null;
+$recheckOnly = $targetIf === '--recheck';
 
 $rules = mwddns_get_rules();
-$results = mwddns_update_all($targetIf);
+$results = mwddns_update_all($recheckOnly ? null : $targetIf, $recheckOnly);
 // Keep the per-rule logging below, then report partial failures to the caller.
 register_shutdown_function(static function () use ($results): void {
+    $failed = false;
     foreach ($results as $result) {
-        if (empty($result['ok'])) {
-            exit(1);
+        if (!empty($result['busy'])) {
+            exit(75); // EX_TEMPFAIL. Retry the transition even if no deadline was saved.
         }
+        $failed = $failed || empty($result['ok']);
+    }
+    if ($failed) {
+        exit(1);
     }
 });
 // Keep the original rule labels even if a later operation reorders configuration.
