@@ -3,7 +3,7 @@
 Release notes and maintenance history for pfSense-MWDDNS.
 See [README.md](README.md) for installation, usage and current operational guidance.
 
-## Unreleased
+## 1.1.9 release
 
 - Keep the last successfully synced address when gateway monitoring is unknown and the WAN still has an address. Other WANs in the same rule can keep updating.
 - Give a missing address 60 seconds to recover, separately for each rule, WAN and record type. Confirmed loss of carrier, an expired matching DHCPv4 lease or a down or disabled WAN bypasses the grace period.
